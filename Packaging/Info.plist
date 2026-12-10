@@ -31,7 +31,7 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>SUFeedURL</key>
-	<string>https://raw.githubusercontent.com/ngzhenghui94/homebrew-tap/main/appcasts/sidebarai.xml</string>
+	<string>https://raw.githubusercontent.com/questfully/homebrew-tap/main/appcasts/sidebarai.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>zSznfRp6EclFMx2Wn4kWcNAODd+YSjrEt4WXrFXU6j4=</string>
 	<key>SURequireSignedFeed</key><true/>

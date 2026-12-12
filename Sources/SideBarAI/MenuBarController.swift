@@ -19,6 +19,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let lastCheckedItem: NSMenuItem
     private var accountItems: [NSMenuItem]
     private let refreshItem: NSMenuItem
+    private var isMenuOpen = false
+    private let relativeTime = RelativeDateTimeFormatter()
 
     init(
         panelController: EdgePanelController,
@@ -106,24 +108,30 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             button.toolTip = "SideBarAI"
         }
 
-        updateMenuTitles()
+        relativeTime.unitsStyle = .abbreviated
         observeStoreChanges()
     }
 
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        updateMenuTitles(for: store.presentationRecords)
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
-        updateMenuTitles()
+        isMenuOpen = true
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        isMenuOpen = false
     }
 
     @objc
     private func toggleVisibility(_ sender: Any?) {
         panelController.toggleVisibility()
-        updateMenuTitles()
     }
 
     @objc
     private func toggleExpanded(_ sender: Any?) {
         panelController.toggleExpanded()
-        updateMenuTitles()
     }
 
     @objc
@@ -134,13 +142,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             return
         }
         panelController.attachToEdge(edge)
-        updateMenuTitles()
     }
 
     @objc
     private func refreshUsage(_ sender: Any?) {
         store.refresh()
-        updateMenuTitles()
     }
 
     @objc
@@ -153,7 +159,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         NSApplication.shared.terminate(nil)
     }
 
-    private func updateMenuTitles() {
+    private func updateMenuTitles(for records: [ProviderRecord]) {
         visibilityItem.title = panelController.isVisible ? "Hide" : "Show"
         visibilityItem.image = Self.symbol(panelController.isVisible ? "eye.slash" : "eye")
         expansionItem.title = panelController.isExpanded ? "Collapse" : "Expand"
@@ -169,7 +175,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         for (item, availableEdge) in zip(attachmentItems, SidebarEdge.allCases) {
             item.state = edge == availableEdge ? .on : .off
         }
-        usageSummaryItem.title = usageSummaryTitle
+        usageSummaryItem.title = usageSummaryTitle(for: records)
         lastCheckedItem.attributedTitle = NSAttributedString(
             string: lastCheckedTitle,
             attributes: [
@@ -177,58 +183,43 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 .foregroundColor: NSColor.tertiaryLabelColor
             ]
         )
-        refreshItem.title = store.isRefreshing ? "Checking Usage…" : "Refresh Usage"
-        refreshItem.isEnabled = !store.isRefreshing
-        updateStatusItem()
-        rebuildAccountItems()
+        rebuildAccountItems(for: records)
     }
 
-    private func updateStatusItem() {
+    private func updateStatusItem(for records: [ProviderRecord]) {
         guard let button = statusItem.button else { return }
-
-        let records = store.presentationRecords
-        let values = records.map { record in
-            QuotaSummary.highestPercentage(in: [record]).map { "\($0)%" } ?? "—"
-        }
-        // Keep a standard icon-sized footprint regardless of the account count.
-        button.title = ""
-        button.imagePosition = .imageOnly
-        let details = zip(records, values).map { record, value in
-            "\(record.displayAccountLabel ?? record.provider.displayName): \(value) highest quota usage"
+        let details = records.map { record in
+            let value = QuotaSummary.highestPercentage(in: [record]).map { "\($0)%" } ?? "—"
+            return "\(record.displayAccountLabel ?? record.provider.displayName): \(value) highest quota usage"
         }.joined(separator: "\n")
         button.toolTip = details.isEmpty ? "SideBarAI · Quota usage unavailable" : "SideBarAI\n" + details
         button.setAccessibilityLabel(button.toolTip)
     }
 
     private func observeStoreChanges() {
-        let store = store
-        withObservationTracking {
-            _ = store.records
-            _ = store.presentationRecords
-            _ = store.hiddenProviders
+        let records = withObservationTracking {
             _ = store.sidebarEdge
             _ = store.isRefreshing
+            return store.presentationRecords
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.updateMenuTitles()
-                self.observeStoreChanges()
+                self?.observeStoreChanges()
             }
         }
+        refreshItem.title = store.isRefreshing ? "Checking Usage…" : "Refresh Usage"
+        refreshItem.isEnabled = !store.isRefreshing
+        updateStatusItem(for: records)
+        if isMenuOpen { updateMenuTitles(for: records) }
     }
 
-    private var menuRecords: [ProviderRecord] {
-        store.presentationRecords
-    }
-
-    private func rebuildAccountItems() {
+    private func rebuildAccountItems(for records: [ProviderRecord]) {
         for item in accountItems {
             menu.removeItem(item)
         }
         accountItems.removeAll(keepingCapacity: true)
 
         var insertionIndex = menu.index(of: lastCheckedItem)
-        for record in menuRecords {
+        for record in records {
             let summary = usageSummary(for: record)
             let title = accountAttributedTitle(for: record, summary: summary)
             let item = NSMenuItem(title: title.string, action: nil, keyEquivalent: "")
@@ -305,8 +296,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         return identity
     }
 
-    private var usageSummaryTitle: String {
-        let records = menuRecords
+    private func usageSummaryTitle(for records: [ProviderRecord]) -> String {
         guard !records.isEmpty else { return "No provider sessions found" }
 
         if store.isRefreshing || records.contains(where: { $0.state.isLoading }) {
@@ -341,9 +331,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             return store.isRefreshing ? "Last checked: updating…" : "Last checked: —"
         }
 
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return "Last checked: \(formatter.localizedString(for: date, relativeTo: Date()))"
+        return "Last checked: \(relativeTime.localizedString(for: date, relativeTo: Date()))"
     }
 
     private func usageSummary(for record: ProviderRecord) -> String {
@@ -362,9 +350,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
             var quota = "\(window.label): \(usageValue(for: window))"
             if let resetDate = window.resetDate {
-                let formatter = RelativeDateTimeFormatter()
-                formatter.unitsStyle = .abbreviated
-                quota += " · resets \(formatter.localizedString(for: resetDate, relativeTo: Date()))"
+                quota += " · resets \(relativeTime.localizedString(for: resetDate, relativeTo: Date()))"
             }
             return quota
         }

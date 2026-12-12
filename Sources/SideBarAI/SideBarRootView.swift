@@ -934,7 +934,7 @@ private struct ExpandedDashboardView: View {
     let onExpandedChange: (Bool) -> Void
     @Environment(\.sideBarLiquidGlassEnabled) private var usesLiquidGlass
     private var panelShape: UnevenRoundedRectangle {
-        let radius: CGFloat = 26
+        let radius: CGFloat = 20
         let radii: RectangleCornerRadii
 
         if isDetached {
@@ -995,24 +995,34 @@ private struct ExpandedDashboardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .center, spacing: 10) {
+            let records = store.presentationRecords
+            HStack(spacing: 6) {
                 SidebarDragHandle(attachment: attachment)
-                BrandMark()
-
-                Spacer(minLength: 6)
+                AppGlyph(size: 25)
+                Text("SideBarAI")
+                    .font(.system(size: 16, weight: .semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Button {
+                    store.refresh()
+                } label: {
+                    Group {
+                        if store.isRefreshing {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                    }
+                    .frame(width: 28, height: 28)
+                }
+                .disabled(store.isRefreshing)
+                .help("Refresh usage")
+                .accessibilityLabel("Refresh provider usage")
 
                 Button(action: onOpenSettings) {
                     Image(systemName: "gearshape")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(SideBarTheme.secondaryText)
                         .frame(width: 28, height: 28)
-                        .background(
-                            usesLiquidGlass ? SideBarTheme.glassSurface : SideBarTheme.elevated,
-                            in: Circle()
-                        )
-                        .sideBarGlassEffect(in: Circle())
                 }
-                .buttonStyle(.plain)
                 .help("Open Settings")
                 .accessibilityLabel("Open SideBarAI Settings")
 
@@ -1020,88 +1030,65 @@ private struct ExpandedDashboardView: View {
                     onExpandedChange(false)
                 } label: {
                     Image(systemName: collapseIconName)
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(SideBarTheme.secondaryText)
                         .frame(width: 28, height: 28)
-                        .background(
-                            usesLiquidGlass ? SideBarTheme.glassSurface : SideBarTheme.elevated,
-                            in: Circle()
-                        )
-                        .sideBarGlassEffect(in: Circle())
                 }
-                .buttonStyle(.plain)
+                .help("Collapse sidebar")
                 .accessibilityLabel("Collapse SideBarAI")
-                .accessibilityHint("Returns to the compact edge rail")
             }
+            .font(.system(size: 14, weight: .medium))
+            .buttonStyle(.plain)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            Divider()
 
-            HStack(spacing: 8) {
-                StatusPill(records: store.presentationRecords, isRefreshing: store.isRefreshing)
-                Spacer(minLength: 6)
-                refreshStatus
-                    .font(SideBarTheme.caption)
-                    .foregroundStyle(SideBarTheme.mutedText)
-                    .lineLimit(1)
-                Button {
-                    store.refresh()
-                } label: {
-                    Group {
-                        if store.isRefreshing {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(SideBarTheme.secondaryText)
+            if records.isEmpty {
+                ContentUnavailableView {
+                    Label("No visible accounts", systemImage: "eye.slash")
+                } description: {
+                    Text("Choose which providers to show in Settings.")
+                } actions: {
+                    Button("Open Settings", action: onOpenSettings)
+                }
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(records) { record in
+                            UsageCardView(record: record, history: store.usageHistory.samples[record.recordID] ?? [])
                         }
                     }
-                        .frame(width: 26, height: 26)
-                        .background(
-                            usesLiquidGlass ? SideBarTheme.glassSurface : SideBarTheme.elevated,
-                            in: Circle()
-                        )
-                        .sideBarGlassEffect(in: Circle())
+                    .padding(12)
                 }
-                .buttonStyle(.plain)
-                .disabled(store.isRefreshing)
-                .help("Refresh usage")
-                .accessibilityLabel("Refresh provider usage")
-                .accessibilityHint("Reads the latest usage from configured provider sessions")
-            }
-            .padding(.top, 16)
-            .padding(.bottom, 14)
-
-            ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(spacing: 10) {
-                    ForEach(store.presentationRecords) { record in
-                        UsageCardView(record: record, history: store.usageHistory.samples[record.recordID] ?? [])
-                    }
-                }
-                .padding(.bottom, 14)
             }
 
-            Label("Read from your local CLI sessions · credentials stay on this Mac", systemImage: "lock.fill")
-                .font(SideBarTheme.caption)
-                .foregroundStyle(SideBarTheme.mutedText)
-                .lineLimit(1)
-                .minimumScaleFactor(0.85)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 10)
-                .overlay(alignment: .top) {
-                    Rectangle()
-                        .fill(SideBarTheme.border)
-                        .frame(height: 1)
+            Divider()
+            HStack(spacing: 6) {
+                let status = ProviderRecord.syncStatus(for: records, isRefreshing: store.isRefreshing)
+                Circle()
+                    .fill(status == .synced ? SideBarTheme.success : SideBarTheme.warning)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                if records.isEmpty {
+                    Text("No accounts shown")
+                } else {
+                    let reporting = records.count { $0.state.snapshot != nil }
+                    Text("\(reporting) of \(records.count) reporting")
+                        .help(status.label.capitalized)
                 }
+                Spacer(minLength: 4)
+                refreshStatus
+                    .lineLimit(1)
+                Image(systemName: "lock.fill")
+                    .help("Credentials stay on this Mac.")
+                    .accessibilityLabel("Credentials stay on this Mac")
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Color.primary.opacity(0.72))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
         }
-        .padding(18)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background {
-            if usesLiquidGlass {
-                panelShape.fill(SideBarTheme.glassSurface)
-            } else {
-                ZStack {
-                    panelShape.fill(SideBarTheme.canvas)
-                    panelShape.fill(SideBarTheme.panelTint)
-                }
-            }
+            panelShape.fill(usesLiquidGlass ? SideBarTheme.glassSurface : SideBarTheme.canvas)
         }
         .sideBarGlassEffect(in: panelShape)
         .clipShape(panelShape)
@@ -1118,75 +1105,10 @@ private struct ExpandedDashboardView: View {
         if store.isRefreshing {
             Text("Checking providers…")
         } else if let date = store.lastRefreshCompleted ?? store.lastRefreshAttempt {
-            Text("Last checked \(date, style: .relative)")
+            Text("Checked \(date, style: .relative) ago")
         } else {
             Text("Last checked —")
         }
     }
 }
 
-@MainActor
-private struct BrandMark: View {
-    var body: some View {
-        HStack(spacing: 9) {
-            AppGlyph(size: 30)
-            VStack(alignment: .leading, spacing: 0) {
-                Text("SideBarAI")
-                    .font(SideBarTheme.title)
-                    .foregroundStyle(SideBarTheme.primaryText)
-                Text("AI usage at a glance")
-                    .font(SideBarTheme.caption)
-                    .foregroundStyle(SideBarTheme.mutedText)
-            }
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("SideBarAI")
-    }
-}
-
-@MainActor
-private struct StatusPill: View {
-    let records: [ProviderRecord]
-    let isRefreshing: Bool
-    @Environment(\.sideBarLiquidGlassEnabled) private var usesLiquidGlass
-    private var status: (label: String, color: Color) {
-        let syncStatus = ProviderRecord.syncStatus(
-            for: records,
-            isRefreshing: isRefreshing
-        )
-        let color: Color
-        switch syncStatus {
-        case .synced:
-            color = SideBarTheme.success
-        case .checking, .partial, .setup:
-            color = SideBarTheme.warning
-        }
-        return (syncStatus.label, color)
-    }
-
-    var body: some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(status.color)
-                .frame(width: 6, height: 6)
-                .shadow(color: status.color.opacity(0.8), radius: 4)
-            Text(status.label)
-                .font(.system(size: 9, weight: .bold, design: .rounded))
-                .tracking(0.7)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .foregroundStyle(SideBarTheme.secondaryText)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(
-            usesLiquidGlass ? SideBarTheme.glassSurface : SideBarTheme.elevated,
-            in: Capsule()
-        )
-        .sideBarGlassEffect(in: Capsule())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Usage status: \(status.label.lowercased())")
-    }
-}

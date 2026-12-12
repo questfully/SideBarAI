@@ -4,7 +4,8 @@ SideBarAI is a native macOS menu-bar utility with an edge-attached, expandable s
 
 ## Features
 
-- Usage windows, percentages, reset times, and account or plan labels.
+- Compare accounts in the expanded sidebar: each quota shows the percentage used and its reset time. Hover over a bar to see the percentage left.
+- Click an account’s **Local OMP** row to see the 30-day model breakdown, excluded records and pricing sources. Click again to collapse it.
 - A trend line on each card showing its peak usage over the last 7 days. Only the percentages and their times are kept, in the app's preferences on this Mac.
 - Local OMP model token totals (including cached input) for the last 30 days, with Codex and Claude cost estimates calculated from published OpenAI and Anthropic rates—not saved dollar amounts or subscription bills.
 - Manual refresh or scheduled refresh every 1, 5, 15, or 30 minutes, or hourly.

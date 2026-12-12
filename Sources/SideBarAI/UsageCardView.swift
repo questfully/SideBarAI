@@ -9,96 +9,79 @@ struct UsageCardView: View {
     @Environment(\.sideBarLiquidGlassEnabled) private var usesLiquidGlass
 
     private var cardShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: 18, style: .continuous)
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 13) {
             header
             content
         }
         .padding(14)
-        .background {
-            ZStack {
-                cardShape.fill(usesLiquidGlass ? SideBarTheme.glassSurface : SideBarTheme.elevated)
-                cardShape.fill(
-                    LinearGradient(
-                        colors: [record.provider.accentColor.opacity(0.10), .clear],
-                        startPoint: .topLeading,
-                        endPoint: .center
-                    )
-                )
-            }
-        }
+        .background(usesLiquidGlass ? SideBarTheme.glassSurface : SideBarTheme.panel, in: cardShape)
         .sideBarGlassEffect(in: cardShape)
-        .overlay {
-            if !usesLiquidGlass {
-                cardShape.stroke(SideBarTheme.border, lineWidth: 0.8)
-            }
-        }
+        .overlay { cardShape.strokeBorder(SideBarTheme.border, lineWidth: 0.5) }
         .accessibilityElement(children: .contain)
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 10) {
-                ProviderTile(provider: record.provider, size: 34)
-
-                VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 9) {
+            ProviderIcon(provider: record.provider, size: 25, tint: record.provider.accentColor)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
                     Text(record.provider.displayName)
-                        .font(SideBarTheme.headline)
-                        .foregroundStyle(SideBarTheme.primaryText)
-                    Text(accountLabel ?? sourceLabel)
-                        .font(SideBarTheme.caption)
-                        .foregroundStyle(SideBarTheme.secondaryText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-
-                Spacer(minLength: 8)
-
-                if let peak = SideBarTheme.percentLabel(peakPercent) {
-                    if history.count > 1 {
-                        Chart(history, id: \.date) {
-                            LineMark(x: .value("Time", $0.date), y: .value("Peak used", min($0.percent, 100)))
-                        }
-                        .chartXAxis(.hidden)
-                        .chartYAxis(.hidden)
-                        .chartYScale(domain: 0...100)
-                        .foregroundStyle(SideBarTheme.usageColor(percentUsed: peakPercent, normal: record.provider.accentColor))
-                        .frame(width: 56, height: 22)
-                        .help("Peak usage over the last 7 days")
-                        .accessibilityLabel("Peak usage trend over the last 7 days")
+                        .font(.system(size: 14, weight: .semibold))
+                        .layoutPriority(1)
+                    if record.isActive {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                            .accessibilityLabel("Active account")
+                            .help("Active account")
                     }
-                    VStack(alignment: .trailing, spacing: 0) {
-                        Text(peak)
-                            .font(.system(size: 22, weight: .bold, design: .rounded))
-                            .foregroundStyle(SideBarTheme.usageColor(percentUsed: peakPercent, normal: SideBarTheme.primaryText))
-                            .monospacedDigit()
-                        Text("PEAK USED")
-                            .font(.system(size: 7, weight: .bold, design: .rounded))
-                            .tracking(0.6)
-                            .foregroundStyle(SideBarTheme.mutedText)
+                    if let plan = record.planStatusLabel {
+                        Text(plan)
+                            .foregroundStyle(.secondary)
+                            .help(plan)
                     }
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel("Peak quota usage \(peak)")
                 }
+                .lineLimit(1)
+                Text(accountLabel ?? sourceLabel)
+                    .foregroundStyle(Color.primary.opacity(0.72))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(accountLabel ?? sourceLabel)
             }
-
-            HStack(spacing: 5) {
-                if record.isActive {
-                    Chip(text: "ACTIVE", color: SideBarTheme.success, showsDot: true)
+            .font(.system(size: 11))
+            Spacer(minLength: 0)
+            if let peak = QuotaSummary.highestPercentage(in: [record]) {
+                if history.count > 1 {
+                    Chart(history, id: \.date) {
+                        LineMark(x: .value("Time", $0.date), y: .value("Peak used", min($0.percent, 100)))
+                            .lineStyle(StrokeStyle(lineWidth: 1.5, lineJoin: .round))
+                    }
+                    .chartXAxis(.hidden)
+                    .chartYAxis(.hidden)
+                    .chartYScale(domain: 0...100)
+                    .foregroundStyle(record.provider.accentColor)
+                    .frame(width: 46, height: 22)
+                    .help("Peak usage over the last 7 days")
+                    .accessibilityLabel("Peak usage trend over the last 7 days")
                 }
-                if let planLabel = record.planStatusLabel {
-                    Chip(text: planLabel.uppercased(), color: record.provider.accentColor)
+                VStack(alignment: .trailing, spacing: 0) {
+                    Text("\(peak)%")
+                        .font(.system(size: 21, weight: .semibold, design: .rounded))
+                        .foregroundStyle(SideBarTheme.usageColor(percentUsed: Double(peak), normal: .primary))
+                        .monospacedDigit()
+                    Text("Peak used")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
                 }
-                stateChip
+                .fixedSize()
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Peak quota usage \(peak)%")
             }
         }
-    }
-
-    private var peakPercent: Double? {
-        QuotaSummary.highestPercentage(in: [record]).map(Double.init)
     }
 
     private var accountLabel: String? {
@@ -134,25 +117,25 @@ struct UsageCardView: View {
             )
 
         case let .usage(snapshot):
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 ForEach(snapshot.windows) { window in
                     UsageWindowRow(window: window, accent: record.provider.accentColor)
                 }
                 ForEach([snapshot.savedResetLabel, snapshot.subscriptionRenewalLabel()].compactMap { $0 }, id: \.self) { label in
                     Label(label, systemImage: "calendar")
-                        .font(SideBarTheme.caption)
+                        .font(.system(size: 11))
                         .foregroundStyle(SideBarTheme.secondaryText)
                 }
                 if snapshot.hasModelUsage {
                     ModelUsageSummaryView(
                         snapshot: snapshot,
-                        accent: record.provider.accentColor
+                        source: "\(snapshot.sourceLabel) · \(updatedLabel(snapshot.updatedAt))"
                     )
+                } else {
+                    Text("\(snapshot.sourceLabel) · \(updatedLabel(snapshot.updatedAt))")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                 }
-
-                Text("\(snapshot.sourceLabel) · \(updatedLabel(snapshot.updatedAt))")
-                    .font(SideBarTheme.caption)
-                    .foregroundStyle(SideBarTheme.mutedText)
             }
         }
     }
@@ -163,20 +146,6 @@ struct UsageCardView: View {
             snapshot.sourceLabel
         default:
             record.provider.sourceDescription
-        }
-    }
-
-    @ViewBuilder
-    private var stateChip: some View {
-        switch record.state {
-        case .loading:
-            Chip(text: "CHECKING", color: SideBarTheme.secondaryText)
-        case .authenticated:
-            Chip(text: "CONNECTED", color: SideBarTheme.success)
-        case .unavailable:
-            Chip(text: "SETUP", color: SideBarTheme.warning)
-        case .usage:
-            EmptyView()
         }
     }
 
@@ -209,40 +178,29 @@ private struct UsageWindowRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(window.label)
-                    .font(SideBarTheme.body.weight(.medium))
-                    .foregroundStyle(SideBarTheme.primaryText)
-
-                Spacer(minLength: 4)
-
+                    .font(.system(size: 12, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Text(window.resetCountdownLabel)
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.primary.opacity(0.72))
+                    .help(window.resetClockLabel ?? window.resetCountdownLabel)
                 Text(valueLabel)
-                    .font(SideBarTheme.caption.weight(.semibold))
-                    .foregroundStyle(levelColor)
-                    .monospacedDigit()
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(minWidth: 64, alignment: .trailing)
+                    .fixedSize(horizontal: true, vertical: false)
             }
-
+            .monospacedDigit()
             if let progress {
-                UsageMeterBar(progress: progress, color: levelColor)
-                    .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(window.label)
-                    .accessibilityValue(valueLabel)
+                UsageMeterBar(progress: progress, color: levelColor, height: 5)
+                    .help("\(Int(((1 - progress) * 100).rounded()))% left")
+                    .accessibilityHidden(true)
             }
-
-            HStack(spacing: 4) {
-                Image(systemName: "clock")
-                    .font(.system(size: 9, weight: .semibold))
-                Text(resetLabel)
-                Spacer(minLength: 4)
-                if let progress {
-                    Text("\(Int(((1 - progress) * 100).rounded()))% left")
-                        .monospacedDigit()
-                }
-            }
-            .font(SideBarTheme.caption)
-            .foregroundStyle(SideBarTheme.mutedText)
         }
+        .accessibilityElement(children: .combine)
     }
 
     private var valueLabel: String {
@@ -269,71 +227,84 @@ private struct UsageWindowRow: View {
             return "Usage reported"
         }
     }
-
-    private var resetLabel: String {
-        window.resetCountdownLabel
-    }
 }
+
 @MainActor
 private struct ModelUsageSummaryView: View {
     let snapshot: UsageSnapshot
-    let accent: Color
+    let source: String
+    @State private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Divider().overlay(SideBarTheme.border)
-
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Local OMP usage · \(OMPModelUsageSource.lookbackLabel)")
-                        .font(SideBarTheme.caption.weight(.semibold))
-                        .foregroundStyle(SideBarTheme.secondaryText)
-                    Text(tokenSummary)
-                        .font(SideBarTheme.caption)
-                        .foregroundStyle(SideBarTheme.mutedText)
-                }
-                Spacer(minLength: 4)
-                if !snapshot.modelUsage.isEmpty {
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text(snapshot.hasUnpricedModelUsage ? "Priced subtotal" : (snapshot.modelPricing?.estimateLabel ?? "Estimate"))
-                            .font(SideBarTheme.caption)
-                            .foregroundStyle(SideBarTheme.mutedText)
-                        Text(costSummary)
-                            .font(SideBarTheme.caption.weight(.semibold))
-                            .foregroundStyle(snapshot.pricedModelCost == nil ? SideBarTheme.mutedText : accent)
-                            .monospacedDigit()
+        VStack(alignment: .leading, spacing: 9) {
+            Divider()
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Local OMP · \(OMPModelUsageSource.lookbackLabel)")
+                            .fontWeight(.medium)
+                        Text(tokenSummary)
+                            .foregroundStyle(Color.primary.opacity(0.72))
                     }
+                    Spacer(minLength: 0)
+                    if !snapshot.modelUsage.isEmpty {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            Text(costSummary)
+                                .font(.system(size: 13, weight: .semibold))
+                                .monospacedDigit()
+                            Text(snapshot.hasUnpricedModelUsage ? "Priced subtotal" : "Estimate")
+                                .foregroundStyle(Color.primary.opacity(0.72))
+                        }
+                        .fixedSize()
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
                 }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .help(expanded ? "Hide model details" : "Show model details and pricing")
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+            .accessibilityHint("Toggle model details and pricing")
+            if expanded { details }
+        }
+        .font(.system(size: 11))
+    }
 
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text("Token counts include cached input.")
+                .foregroundStyle(.secondary)
             ForEach(snapshot.modelUsage) { usage in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(usage.modelID)
-                            .font(SideBarTheme.caption.weight(.semibold))
+                            .fontWeight(.semibold)
+                            .help(usage.modelID)
                             .foregroundStyle(SideBarTheme.primaryText)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Text("\(usage.requestCount) \(usage.requestCount == 1 ? "request" : "requests")")
-                            .font(SideBarTheme.caption)
-                            .foregroundStyle(SideBarTheme.mutedText)
+                            .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 4)
                     VStack(alignment: .trailing, spacing: 2) {
                         Text(UsageNumberFormatter.compactTokenString(usage.totalTokens).map { "\($0) tokens" } ?? "Tokens unavailable")
-                            .font(SideBarTheme.caption)
                             .foregroundStyle(SideBarTheme.secondaryText)
                             .monospacedDigit()
                         if let cost = usage.estimatedCost,
                            let formatted = UsageNumberFormatter.currencyString(cost) {
                             Text("≈ \(formatted)")
-                                .font(SideBarTheme.caption)
-                                .foregroundStyle(accent)
+                                .foregroundStyle(.primary)
                                 .monospacedDigit()
                         } else {
                             Text("Cost unavailable")
-                                .font(SideBarTheme.caption)
-                                .foregroundStyle(SideBarTheme.mutedText)
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -341,25 +312,23 @@ private struct ModelUsageSummaryView: View {
 
             if snapshot.hasUnpricedModelUsage {
                 Text("Subtotal excludes models without published rates or usable token/speed data.")
-                    .font(SideBarTheme.caption)
-                    .foregroundStyle(SideBarTheme.mutedText)
+                    .foregroundStyle(Color.primary.opacity(0.72))
                     .fixedSize(horizontal: false, vertical: true)
             }
             if snapshot.unattributedModelRequestCount > 0 {
                 Text("\(snapshot.unattributedModelRequestCount) provider-wide records excluded; account ownership is unknown.")
-                    .font(SideBarTheme.caption)
-                    .foregroundStyle(SideBarTheme.mutedText)
+                    .foregroundStyle(Color.primary.opacity(0.72))
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             if let pricing = snapshot.modelPricing {
                 Link(pricing.rateLinkTitle, destination: pricing.sourceURL)
-                    .font(SideBarTheme.caption)
                 Text(pricing.assumptions + " Partial local OMP history, not your subscription bill.")
-                    .font(SideBarTheme.caption)
-                    .foregroundStyle(SideBarTheme.mutedText)
+                    .foregroundStyle(Color.primary.opacity(0.72))
                     .fixedSize(horizontal: false, vertical: true)
             }
+            Text(source)
+                .foregroundStyle(.secondary)
         }
         .accessibilityElement(children: .contain)
     }
@@ -370,7 +339,7 @@ private struct ModelUsageSummaryView: View {
             return "No account-linked model totals available."
         }
         let count = snapshot.modelUsage.count
-        return "\(formatted) tokens incl. cached input · \(count) \(count == 1 ? "model" : "models")"
+        return "\(formatted) tokens · \(count) \(count == 1 ? "model" : "models")"
     }
 
     private var costSummary: String {
@@ -398,7 +367,7 @@ private struct StatusMessage: View {
                     .font(SideBarTheme.body.weight(.semibold))
                     .foregroundStyle(SideBarTheme.primaryText)
                 Text(detail)
-                    .font(SideBarTheme.caption)
+                    .font(.system(size: 11))
                     .foregroundStyle(SideBarTheme.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
             }

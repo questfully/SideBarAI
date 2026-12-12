@@ -594,6 +594,29 @@ struct UsageBoundsTests {
     }
 
     @Test
+    func modelUsageUsesAssistantTimeThenFallsBackToEntryTime() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let identity = OMPAccountIdentity(provider: "openai-codex", accountID: "timestamps")
+        let pin = try #require(identity.credentialPinHash)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let records = """
+        {"type":"credential_pin","provider":"openai-codex","hash":"\(pin)"}
+
+        {"type":"message","timestamp":1800000000,"message":{"role":"toolResult","provider":"openai-codex","model":"m","usage":{"totalTokens":1}}}
+        {"type":"message","timestamp":1800000000,"message":{"role":"assistant","timestamp":1800000001,"provider":"openai-codex","model":"m","usage":{"totalTokens":2}}}
+        {"type":"message","timestamp":"2027-01-15T08:00:00Z","message":{"role":"assistant","timestamp":"invalid","provider":"openai-codex","model":"m","usage":{"totalTokens":4}}}
+        {"type":"message","timestamp":1800000000,"message":{"role":"assistant","provider":"openai-codex","model":"m","usage":{"totalTokens":8}}}
+        """
+        let file = root.appendingPathComponent("session.jsonl")
+        try Data(records.utf8).write(to: file)
+        try FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
+        let report = await OMPModelUsageSource(sessionsDirectory: root).report(for: identity, now: now)
+        #expect(report.summaries.first?.totalTokens == 12)
+    }
+
+    @Test
     func modelUsageCacheTracksFileChangesAndAccountReassignment() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("SideBarAI-cache-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

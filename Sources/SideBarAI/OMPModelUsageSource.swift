@@ -90,11 +90,8 @@ actor OMPModelUsageSource {
                     continue
                 }
                 guard eventPin == credentialPinHash else { continue }
-                if grouped[event.modelID] == nil {
-                    grouped[event.modelID] = ModelUsageAccumulator()
-                    order.append(event.modelID)
-                }
-                grouped[event.modelID]?.add(event)
+                if grouped[event.modelID] == nil { order.append(event.modelID) }
+                grouped[event.modelID, default: ModelUsageAccumulator()].add(event)
             }
         }
         return OMPModelUsageReport(
@@ -156,66 +153,41 @@ actor OMPModelUsageSource {
         var events: [OMPPinnedModelUsageEvent] = []
         var pinsByProvider: [String: String] = [:]
         var serviceTier: CodexServiceTier = .standard
-        for line in data.split(whereSeparator: { $0 == 0x0A }) {
-            guard let entry = try? decoder.decode(OMPSessionEntry.self, from: line) else { continue }
-            if entry.type == "credential_pin" {
-                guard let provider = normalized(entry.provider),
-                      let hash = normalized(entry.hash) else { continue }
+        let newline = Data([0x0A])
+        var start = data.startIndex
+        while start < data.endIndex {
+            let separator = data.range(of: newline, in: start..<data.endIndex)
+            let end = separator?.lowerBound ?? data.endIndex
+            let line = data[start..<end]
+            start = separator?.upperBound ?? data.endIndex
+            guard !line.isEmpty, let entry = try? decoder.decode(OMPSessionEntry.self, from: line) else { continue }
+            switch entry {
+            case let .pin(provider, hash):
+                guard let provider = normalized(provider), let hash = normalized(hash) else { continue }
                 pinsByProvider[provider.lowercased()] = hash.lowercased()
+            case let .tier(tier):
+                serviceTier = tier
+            case let .usage(provider, model, usage, timestamp):
+                guard let provider = normalized(provider)?.lowercased(),
+                      let modelID = normalized(model) else { continue }
+                let pin = pinsByProvider[provider]
+                events.append(OMPPinnedModelUsageEvent(
+                    provider: provider, credentialPinHash: pin, modelID: modelID, timestamp: timestamp,
+                    input: usage.inputValue, output: usage.outputValue,
+                    cacheRead: usage.cacheReadValue, cacheWrite: usage.cacheWriteValue,
+                    total: usage.totalValue,
+                    estimatedCost: pin == nil ? nil : usage.estimatedCost(
+                        provider: provider, modelID: modelID, serviceTier: serviceTier
+                    )
+                ))
+            case .ignored:
                 continue
-            }
-            if entry.type == "service_tier_change" {
-                serviceTier = entry.serviceTier ?? .unsupported
-                continue
-            }
-            if entry.type == "model_usage",
-               let event = makeEvent(
-                   provider: entry.provider, modelID: entry.model, usage: entry.usage,
-                   timestamp: entry.timestamp?.date, serviceTier: serviceTier, pinsByProvider: pinsByProvider
-               ) {
-                events.append(event)
-                continue
-            }
-            guard entry.type == "message", let message = entry.message,
-                  message.role == "assistant" else { continue }
-            if let event = makeEvent(
-                provider: message.provider, modelID: message.model, usage: message.usage,
-                timestamp: message.timestamp?.date ?? entry.timestamp?.date,
-                serviceTier: serviceTier, pinsByProvider: pinsByProvider
-            ) {
-                events.append(event)
             }
         }
         return events
     }
 
-    private static func makeEvent(
-        provider: String?,
-        modelID: String?,
-        usage: OMPTokenUsagePayload?,
-        timestamp: Date?,
-        serviceTier: CodexServiceTier,
-        pinsByProvider: [String: String]
-    ) -> OMPPinnedModelUsageEvent? {
-        guard let provider = normalized(provider),
-              let modelID = normalized(modelID),
-              let usage,
-              let timestamp else {
-            return nil
-        }
-
-        return OMPPinnedModelUsageEvent(
-            provider: provider.lowercased(),
-            credentialPinHash: pinsByProvider[provider.lowercased()],
-            modelID: modelID,
-            timestamp: timestamp,
-            usage: usage,
-            serviceTier: serviceTier
-        )
-    }
-
-    private static func normalized(_ value: String?) -> String? {
-        guard let value else { return nil }
+    private static func normalized(_ value: String) -> String? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
@@ -262,8 +234,12 @@ private struct OMPPinnedModelUsageEvent: Sendable {
     let credentialPinHash: String?
     let modelID: String
     let timestamp: Date
-    let usage: OMPTokenUsagePayload
-    let serviceTier: CodexServiceTier
+    let input: Double
+    let output: Double
+    let cacheRead: Double
+    let cacheWrite: Double
+    let total: Double
+    let estimatedCost: Double?
 }
 
 private struct ModelUsageAccumulator: Sendable {
@@ -278,18 +254,17 @@ private struct ModelUsageAccumulator: Sendable {
     private var isValid = true
 
     mutating func add(_ event: OMPPinnedModelUsageEvent) {
-        let usage = event.usage
         let (nextRequestCount, requestOverflow) = requestCount.addingReportingOverflow(1)
         guard !requestOverflow else {
             isValid = false
             return
         }
 
-        let nextInputTokens = inputTokens + usage.inputValue
-        let nextOutputTokens = outputTokens + usage.outputValue
-        let nextCacheReadTokens = cacheReadTokens + usage.cacheReadValue
-        let nextCacheWriteTokens = cacheWriteTokens + usage.cacheWriteValue
-        let nextTotalTokens = totalTokens + usage.totalValue
+        let nextInputTokens = inputTokens + event.input
+        let nextOutputTokens = outputTokens + event.output
+        let nextCacheReadTokens = cacheReadTokens + event.cacheRead
+        let nextCacheWriteTokens = cacheWriteTokens + event.cacheWrite
+        let nextTotalTokens = totalTokens + event.total
         guard nextInputTokens.isFinite, nextInputTokens >= 0,
               nextOutputTokens.isFinite, nextOutputTokens >= 0,
               nextCacheReadTokens.isFinite, nextCacheReadTokens >= 0,
@@ -306,7 +281,7 @@ private struct ModelUsageAccumulator: Sendable {
         cacheWriteTokens = nextCacheWriteTokens
         totalTokens = nextTotalTokens
 
-        if let cost = usage.estimatedCost(provider: event.provider, modelID: event.modelID, serviceTier: event.serviceTier) {
+        if let cost = event.estimatedCost {
             let nextEstimatedCost = estimatedCost + cost
             guard nextEstimatedCost.isFinite, nextEstimatedCost >= 0 else {
                 isValid = false
@@ -337,68 +312,51 @@ private struct ModelUsageAccumulator: Sendable {
 
 }
 
-private struct OMPSessionEntry: Decodable, Sendable {
-    let type: String?
-    let timestamp: OMPHistoryDate?
-    let provider: String?
-    let model: String?
-    let hash: String?
-    let usage: OMPTokenUsagePayload?
-    let message: OMPHistoryMessage?
-    let serviceTier: CodexServiceTier?
+private enum OMPSessionEntry: Decodable, Sendable {
+    case pin(String, String)
+    case tier(CodexServiceTier)
+    case usage(String, String, OMPTokenUsagePayload, Date)
+    case ignored
 
     private enum CodingKeys: String, CodingKey {
-        case type
-        case timestamp
-        case provider
-        case model
-        case hash
-        case usage
-        case message
-        case serviceTier
+        case type, timestamp, provider, model, hash, usage, message, serviceTier, role
     }
 
     init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        type = try? container.decode(String.self, forKey: .type)
-        if type == "model_usage" || type == "message" {
-            timestamp = try? container.decode(OMPHistoryDate.self, forKey: .timestamp)
-        } else {
-            timestamp = nil
+        let entry = try decoder.container(keyedBy: CodingKeys.self)
+        let payload: KeyedDecodingContainer<CodingKeys>
+        let messageDate: Date?
+        switch try entry.decode(String.self, forKey: .type) {
+        case "credential_pin":
+            self = try .pin(entry.decode(String.self, forKey: .provider), entry.decode(String.self, forKey: .hash))
+            return
+        case "service_tier_change":
+            self = .tier((try? entry.decode(OMPServiceTierSelection.self, forKey: .serviceTier))?.value ?? .unsupported)
+            return
+        case "model_usage":
+            payload = entry
+            messageDate = nil
+        case "message":
+            payload = try entry.nestedContainer(keyedBy: CodingKeys.self, forKey: .message)
+            guard try payload.decode(String.self, forKey: .role) == "assistant" else {
+                self = .ignored
+                return
+            }
+            messageDate = try payload.decodeIfPresent(OMPHistoryDate.self, forKey: .timestamp)?.date
+        default:
+            self = .ignored
+            return
         }
-        provider = try? container.decode(String.self, forKey: .provider)
-        model = try? container.decode(String.self, forKey: .model)
-        hash = try? container.decode(String.self, forKey: .hash)
-        usage = try? container.decode(OMPTokenUsagePayload.self, forKey: .usage)
-        message = try? container.decode(OMPHistoryMessage.self, forKey: .message)
-        serviceTier = type == "service_tier_change"
-            ? (try? container.decode(OMPServiceTierSelection.self, forKey: .serviceTier))?.value ?? .unsupported
-            : nil
-    }
-}
 
-private struct OMPHistoryMessage: Decodable, Sendable {
-    let role: String?
-    let provider: String?
-    let model: String?
-    let timestamp: OMPHistoryDate?
-    let usage: OMPTokenUsagePayload?
-
-    private enum CodingKeys: String, CodingKey {
-        case role
-        case provider
-        case model
-        case timestamp
-        case usage
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        role = try? container.decode(String.self, forKey: .role)
-        provider = try? container.decode(String.self, forKey: .provider)
-        model = try? container.decode(String.self, forKey: .model)
-        timestamp = try? container.decode(OMPHistoryDate.self, forKey: .timestamp)
-        usage = try? container.decode(OMPTokenUsagePayload.self, forKey: .usage)
+        guard let usage = try payload.decodeIfPresent(OMPTokenUsagePayload.self, forKey: .usage),
+              let date = try messageDate ?? entry.decode(OMPHistoryDate.self, forKey: .timestamp).date else {
+            self = .ignored
+            return
+        }
+        self = try .usage(
+            payload.decode(String.self, forKey: .provider),
+            payload.decode(String.self, forKey: .model), usage, date
+        )
     }
 }
 

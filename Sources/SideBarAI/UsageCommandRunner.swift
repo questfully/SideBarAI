@@ -160,8 +160,6 @@ struct ProcessUsageCommandRunner: UsageCommandRunning {
 
 private final class ProcessExecution: @unchecked Sendable {
     private let process: Process
-    private let outputURL: URL
-    private let outputHandle: FileHandle
     private let outputPipe: Pipe
     private let errorHandle: FileHandle
     private let inputHandle: FileHandle
@@ -173,7 +171,7 @@ private final class ProcessExecution: @unchecked Sendable {
 
     private var continuation: CheckedContinuation<Data, Error>?
     private var readerTask: Task<Void, Never>?
-    private var outputBytes = 0
+    private var output = Data()
     private var readerError: Error?
     private var requestedError: Error?
     private var terminationStatus: Int32?
@@ -208,33 +206,17 @@ private final class ProcessExecution: @unchecked Sendable {
             workingDirectoryURL = nil
         }
 
-        let outputURL = (workingDirectoryURL ?? fileManager.temporaryDirectory)
-            .appendingPathComponent("SideBarAI-usage-\(UUID().uuidString).json")
-        guard fileManager.createFile(
-            atPath: outputURL.path,
-            contents: Data(),
-            attributes: [.posixPermissions: 0o600]
-        ) else {
-            if let workingDirectoryURL { try? fileManager.removeItem(at: workingDirectoryURL) }
-            throw UsageCommandError.commandFailed(-1)
-        }
-
-        let outputHandle: FileHandle
         let errorHandle: FileHandle
         let inputHandle: FileHandle
         do {
-            outputHandle = try FileHandle(forWritingTo: outputURL)
             errorHandle = try FileHandle(forWritingTo: URL(fileURLWithPath: "/dev/null"))
             inputHandle = try FileHandle(forReadingFrom: URL(fileURLWithPath: "/dev/null"))
         } catch {
-            try? fileManager.removeItem(at: outputURL)
             if let workingDirectoryURL { try? fileManager.removeItem(at: workingDirectoryURL) }
             throw error
         }
 
         self.fileManager = fileManager
-        self.outputURL = outputURL
-        self.outputHandle = outputHandle
         self.outputPipe = Pipe()
         self.errorHandle = errorHandle
         self.inputHandle = inputHandle
@@ -349,37 +331,16 @@ private final class ProcessExecution: @unchecked Sendable {
             return false
         }
 
-        let remaining = maximumOutputBytes - outputBytes
-        if chunk.count > remaining {
-            if remaining > 0 {
-                do {
-                    try outputHandle.write(contentsOf: Data(chunk.prefix(remaining)))
-                    outputBytes += remaining
-                } catch {
-                    readerError = error
-                }
-            }
-            if requestedError == nil {
-                requestedError = UsageCommandError.outputTooLarge
-            }
+        guard chunk.count <= maximumOutputBytes - output.count else {
+            requestedError = UsageCommandError.outputTooLarge
             lock.unlock()
             terminateProcess()
             closeOutputReader()
             return false
         }
-
-        do {
-            try outputHandle.write(contentsOf: chunk)
-            outputBytes += chunk.count
-            lock.unlock()
-            return true
-        } catch {
-            readerError = error
-            lock.unlock()
-            terminateProcess()
-            closeOutputReader()
-            return false
-        }
+        output.append(chunk)
+        lock.unlock()
+        return true
     }
 
     private func readerFinished(with error: Error?) {
@@ -454,6 +415,7 @@ private final class ProcessExecution: @unchecked Sendable {
         let requestedError = self.requestedError
         let readerError = self.readerError
         let status = self.terminationStatus
+        let output = self.output
         lock.unlock()
 
         readerTask?.cancel()
@@ -465,7 +427,7 @@ private final class ProcessExecution: @unchecked Sendable {
         } else if let readerError {
             result = .failure(readerError)
         } else if let status, status == 0 {
-            result = Result { try Data(contentsOf: outputURL) }
+            result = .success(output)
         } else {
             result = .failure(UsageCommandError.commandFailed(status ?? -1))
         }
@@ -484,13 +446,11 @@ private final class ProcessExecution: @unchecked Sendable {
     private func closeHandles() {
         closeOutputReader()
         closeOutputWriter()
-        try? outputHandle.close()
         try? errorHandle.close()
         try? inputHandle.close()
     }
 
     private func removeArtifacts() {
-        try? fileManager.removeItem(at: outputURL)
         if let workingDirectoryURL {
             try? fileManager.removeItem(at: workingDirectoryURL)
         }

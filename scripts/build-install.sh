@@ -8,10 +8,12 @@ DRY_RUN=false
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--configuration debug|release] [--install-dir PATH] [--dry-run]
+Usage: $(basename "$0") [--configuration debug|release] [--install-dir PATH] [--publish] [--dry-run]
 
-Builds SideBarAI with SwiftPM, packages it as an app bundle, and installs it.
+Builds SideBarAI with SwiftPM, packages it as an ad-hoc signed app bundle, and installs it.
 Defaults: release configuration, /Applications destination.
+--publish (release only, maintainers): Developer ID sign, notarize and publish a public
+GitHub release and Homebrew update before installing.
 EOF
 }
 
@@ -29,6 +31,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --dry-run)
             DRY_RUN=true
+            shift
+            ;;
+        --publish)
+            export SIDEBARAI_PUBLISH=1
             shift
             ;;
         --help|-h)

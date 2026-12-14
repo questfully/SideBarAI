@@ -155,14 +155,15 @@ enum UsageNumberFormatter {
 
         let divisor: Double
         let suffix: String
+        // Pick the suffix from the value as displayed, so 999,960 reads "1.0M", not "1000.0K".
         switch value {
-        case 1_000_000_000...:
+        case 999_950_000...:
             divisor = 1_000_000_000
             suffix = "B"
-        case 1_000_000...:
+        case 999_950...:
             divisor = 1_000_000
             suffix = "M"
-        case 1_000...:
+        case 999.5...:
             divisor = 1_000
             suffix = "K"
         default:
@@ -280,15 +281,6 @@ struct UsageSnapshot: Equatable, Sendable {
         return "Renews \(subscriptionRenewsAt.formatted(.dateTime.month(.abbreviated).day().year()))"
     }
 
-    var estimatedCost: Double? {
-        guard !modelUsage.isEmpty,
-              modelUsage.allSatisfy({ $0.estimatedCost != nil }) else {
-            return nil
-        }
-
-        return pricedModelCost
-    }
-
     var pricedModelCost: Double? {
         var total = 0.0
         var hasPrice = false
@@ -308,6 +300,19 @@ struct UsageSnapshot: Equatable, Sendable {
 
     var hasUnpricedModelUsage: Bool {
         modelUsage.contains { $0.estimatedCost == nil }
+    }
+
+    /// Unpriced models only add cost, so a partial subtotal is shown as a floor.
+    var modelCostLabel: String? {
+        guard let cost = pricedModelCost, let formatted = UsageNumberFormatter.currencyString(cost) else { return nil }
+        return "\(hasUnpricedModelUsage ? "≥" : "≈") \(formatted)"
+    }
+
+    var modelTokenLine: String? {
+        guard let tokens = totalModelTokens, let formatted = UsageNumberFormatter.compactTokenString(tokens) else {
+            return nil
+        }
+        return "\(formatted) tokens · \(modelUsage.count) \(modelUsage.count == 1 ? "model" : "models")"
     }
 
     var hasModelUsage: Bool {
@@ -690,73 +695,13 @@ private enum CodexUsageAggregation {
         }
     }
     private static func aggregateModelUsage(from entries: [UsageEntry]) -> [ModelUsageSummary] {
-        var grouped: [String: [ModelUsageSummary]] = [:]
+        var grouped: [String: ModelUsageAccumulator] = [:]
         var order: [String] = []
-
-        for entry in entries {
-            for summary in entry.snapshot.modelUsage {
-                if grouped[summary.modelID] == nil {
-                    order.append(summary.modelID)
-                }
-                grouped[summary.modelID, default: []].append(summary)
-            }
+        for summary in entries.flatMap(\.snapshot.modelUsage) {
+            if grouped[summary.modelID] == nil { order.append(summary.modelID) }
+            grouped[summary.modelID, default: ModelUsageAccumulator()].add(summary)
         }
-
-        return order.compactMap { modelID in
-            guard let summaries = grouped[modelID], !summaries.isEmpty else { return nil }
-
-            var requestCount = 0
-            var inputTokens = 0.0
-            var outputTokens = 0.0
-            var cacheReadTokens = 0.0
-            var cacheWriteTokens = 0.0
-            var totalTokens = 0.0
-            var estimatedCost = 0.0
-            var hasCompleteCost = true
-
-            for summary in summaries {
-                let (nextRequestCount, requestOverflow) = requestCount.addingReportingOverflow(summary.requestCount)
-                guard !requestOverflow else { return nil }
-                requestCount = nextRequestCount
-                inputTokens += summary.inputTokens
-                outputTokens += summary.outputTokens
-                cacheReadTokens += summary.cacheReadTokens
-                cacheWriteTokens += summary.cacheWriteTokens
-                totalTokens += summary.totalTokens
-                if let cost = summary.estimatedCost {
-                    estimatedCost += cost
-                } else {
-                    hasCompleteCost = false
-                }
-            }
-
-            guard inputTokens.isFinite,
-                  outputTokens.isFinite,
-                  cacheReadTokens.isFinite,
-                  cacheWriteTokens.isFinite,
-                  totalTokens.isFinite,
-                  inputTokens >= 0,
-                  outputTokens >= 0,
-                  cacheReadTokens >= 0,
-                  cacheWriteTokens >= 0,
-                  totalTokens >= 0 else {
-                return nil
-            }
-            if hasCompleteCost {
-                guard estimatedCost.isFinite, estimatedCost >= 0 else { return nil }
-            }
-
-            return ModelUsageSummary(
-                modelID: modelID,
-                requestCount: requestCount,
-                inputTokens: inputTokens,
-                outputTokens: outputTokens,
-                cacheReadTokens: cacheReadTokens,
-                cacheWriteTokens: cacheWriteTokens,
-                totalTokens: totalTokens,
-                estimatedCost: hasCompleteCost ? estimatedCost : nil
-            )
-        }
+        return order.compactMap { grouped[$0]?.summary(modelID: $0) }
     }
 
     private static func normalizedWindowLabel(_ label: String) -> String {

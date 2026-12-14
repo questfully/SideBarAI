@@ -228,7 +228,8 @@ struct UsageBoundsTests {
         }
         #expect(integratedSnapshot.modelUsage == report.summaries)
         #expect(integratedSnapshot.unattributedModelRequestCount == report.unattributedRequestCount)
-        #expect(abs((integratedSnapshot.estimatedCost ?? -1) - 0.0016525) < 0.000000001)
+        #expect(abs((integratedSnapshot.pricedModelCost ?? -1) - 0.0016525) < 0.000000001)
+        #expect(!integratedSnapshot.hasUnpricedModelUsage)
     }
 
     @Test
@@ -311,8 +312,9 @@ struct UsageBoundsTests {
         #expect(report.summaries.first { $0.modelID == "gpt-5.6-luna" }?.estimatedCost == nil)
         let snapshot = UsageSnapshot(windows: [], updatedAt: now, accountLabel: nil, planLabel: nil, sourceLabel: "fixture")
             .withModelUsage(report)
-        #expect(snapshot.estimatedCost == nil)
+        #expect(snapshot.hasUnpricedModelUsage)
         #expect(abs((snapshot.pricedModelCost ?? -1) - 0.034) < 1e-12)
+        #expect(snapshot.modelCostLabel == "≥ $0.03")
     }
 
     @Test
@@ -468,7 +470,7 @@ struct UsageBoundsTests {
         #expect(snapshot.unattributedModelRequestCount == 1)
         #expect(snapshot.hasModelUsage)
         #expect(snapshot.modelUsageDetail != nil)
-        #expect(snapshot.estimatedCost == nil)
+        #expect(snapshot.pricedModelCost == nil)
     }
 
     @Test
@@ -515,7 +517,8 @@ struct UsageBoundsTests {
         #expect(snapshot.modelUsage.first?.inputTokens == 3)
         #expect(snapshot.modelUsage.first?.cacheReadTokens == 5)
         #expect(snapshot.modelUsage.first?.estimatedCost == nil)
-        #expect(snapshot.estimatedCost == nil)
+        #expect(snapshot.pricedModelCost == nil)
+        #expect(snapshot.modelCostLabel == nil)
     }
 
 

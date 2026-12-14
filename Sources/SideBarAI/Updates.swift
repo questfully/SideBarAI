@@ -2,7 +2,7 @@ import AppKit
 import Sparkle
 
 @MainActor
-final class AppUpdates: NSObject, SPUUpdaterDelegate, NSMenuItemValidation {
+final class AppUpdates: NSObject, SPUUpdaterDelegate {
     static let shared = AppUpdates()
     private var controller: SPUStandardUpdaterController?
 
@@ -17,13 +17,14 @@ final class AppUpdates: NSObject, SPUUpdaterDelegate, NSMenuItemValidation {
         controller.startUpdater()
     }
 
-    func menuItem() -> NSMenuItem {
-        let item = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
+    func configure(_ item: NSMenuItem) {
+        item.title = "Check for Updates…"
+        item.action = #selector(checkForUpdates(_:))
         item.target = self
-        return item
     }
 
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { controller?.updater.canCheckForUpdates == true }
+    // The menu disables auto-enabling, so MenuBarController applies this when the menu opens.
+    var canCheckForUpdates: Bool { controller?.updater.canCheckForUpdates == true }
     @objc private func checkForUpdates(_ sender: Any?) { controller?.checkForUpdates(sender) }
     func updaterShouldPromptForPermissionToCheck(forUpdates updater: SPUUpdater) -> Bool { false }
 

@@ -126,15 +126,17 @@ struct UsageCardView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(SideBarTheme.secondaryText)
                 }
-                if snapshot.hasModelUsage {
-                    ModelUsageSummaryView(
-                        snapshot: snapshot,
-                        source: "\(snapshot.sourceLabel) · \(updatedLabel(snapshot.updatedAt))"
-                    )
-                } else {
-                    Text("\(snapshot.sourceLabel) · \(updatedLabel(snapshot.updatedAt))")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                TimelineView(.everyMinute) { _ in
+                    if snapshot.hasModelUsage {
+                        ModelUsageSummaryView(
+                            snapshot: snapshot,
+                            source: "\(snapshot.sourceLabel) · \(snapshot.updatedLabel)"
+                        )
+                    } else {
+                        Text("\(snapshot.sourceLabel) · \(snapshot.updatedLabel)")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -149,19 +151,6 @@ struct UsageCardView: View {
         }
     }
 
-    private func updatedLabel(_ date: Date) -> String {
-        let seconds = Date().timeIntervalSince(date)
-        guard seconds.isFinite else {
-            return seconds.sign == .minus ? "Updated just now" : "Updated a long time ago"
-        }
-        if seconds < 60 {
-            return "Updated just now"
-        }
-        guard let minutes = UsageNumberFormatter.truncatedInteger(seconds / 60) else {
-            return "Updated a long time ago"
-        }
-        return minutes == 1 ? "Updated 1 min ago" : "Updated \(minutes) min ago"
-    }
 }
 
 @MainActor
@@ -184,11 +173,13 @@ private struct UsageWindowRow: View {
                     .font(.system(size: 12, weight: .medium))
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
-                Text(window.resetCountdownLabel)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color.primary.opacity(0.72))
-                    .help(window.resetClockLabel ?? window.resetCountdownLabel)
-                Text(valueLabel)
+                TimelineView(.everyMinute) { _ in
+                    Text(window.resetCountdownLabel)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color.primary.opacity(0.72))
+                        .help(window.resetClockLabel ?? window.resetCountdownLabel)
+                }
+                Text(window.usageValueLabel)
                     .font(.system(size: 12, weight: .semibold))
                     .frame(minWidth: 64, alignment: .trailing)
                     .fixedSize(horizontal: true, vertical: false)
@@ -203,30 +194,6 @@ private struct UsageWindowRow: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var valueLabel: String {
-        if let percentage = window.percentUsed,
-           let formatted = UsageNumberFormatter.roundedIntegerString(percentage) {
-            return "\(formatted)% used"
-        }
-
-        switch window.unit {
-        case .tokens:
-            guard let formatted = UsageNumberFormatter.roundedIntegerString(window.used) else {
-                return "Usage unavailable"
-            }
-            return "\(formatted) tokens"
-        case .requests:
-            guard let formatted = UsageNumberFormatter.roundedIntegerString(window.used) else {
-                return "Usage unavailable"
-            }
-            return "\(formatted) requests"
-        case .currency:
-            guard window.used.isFinite else { return "Usage unavailable" }
-            return String(format: "$%.2f", window.used)
-        case .percent:
-            return "Usage reported"
-        }
-    }
 }
 
 @MainActor
@@ -246,13 +213,13 @@ private struct ModelUsageSummaryView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Local OMP · \(OMPModelUsageSource.lookbackLabel)")
                             .fontWeight(.medium)
-                        Text(tokenSummary)
+                        Text(snapshot.modelTokenLine ?? "No account-linked model totals available.")
                             .foregroundStyle(Color.primary.opacity(0.72))
                     }
                     Spacer(minLength: 0)
                     if !snapshot.modelUsage.isEmpty {
                         VStack(alignment: .trailing, spacing: 2) {
-                            Text(costSummary)
+                            Text(snapshot.modelCostLabel ?? "Unavailable")
                                 .font(.system(size: 13, weight: .semibold))
                                 .monospacedDigit()
                             Text(snapshot.hasUnpricedModelUsage ? "Priced subtotal" : "Estimate")
@@ -333,21 +300,6 @@ private struct ModelUsageSummaryView: View {
         .accessibilityElement(children: .contain)
     }
 
-    private var tokenSummary: String {
-        guard let total = snapshot.totalModelTokens,
-              let formatted = UsageNumberFormatter.compactTokenString(total) else {
-            return "No account-linked model totals available."
-        }
-        let count = snapshot.modelUsage.count
-        return "\(formatted) tokens · \(count) \(count == 1 ? "model" : "models")"
-    }
-
-    private var costSummary: String {
-        guard let cost = snapshot.pricedModelCost,
-              let formatted = UsageNumberFormatter.currencyString(cost) else { return "Unavailable" }
-        // Unpriced models only add cost, so a partial subtotal is a floor.
-        return "\(snapshot.hasUnpricedModelUsage ? "≥" : "≈") \(formatted)"
-    }
 }
 
 @MainActor

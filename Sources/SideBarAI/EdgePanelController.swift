@@ -171,6 +171,13 @@ enum SidebarFramePlacement {
         return result
     }
 
+    /// The bubble side facing the rail. AppKit's y axis points up, SwiftUI's down.
+    static func peekTailEdge(peek: CGRect, panel: CGRect) -> Edge {
+        if peek.minX >= panel.maxX { return .leading }
+        if peek.maxX <= panel.minX { return .trailing }
+        return peek.minY >= panel.maxY ? .bottom : .top
+    }
+
     private static func edgeDistance(
         for frame: CGRect,
         to visibleFrame: CGRect,
@@ -310,9 +317,20 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
     private let peekPanel: EdgePanel
     private let onOpenSettings: () -> Void
     private var hostingView: NSHostingView<SideBarRootView>? = nil
-    private var lifecycleState = PanelLifecycleState()
-    private(set) var isExpanded = false
-    private(set) var isPeeking = false
+    private var lifecycleState = PanelLifecycleState() {
+        didSet { updateGlobalPointerMonitor() }
+    }
+    private(set) var isExpanded = false {
+        didSet { updateGlobalPointerMonitor() }
+    }
+    private(set) var isPeeking = false {
+        didSet { updateGlobalPointerMonitor() }
+    }
+    /// Auto-collapse arms only after the pointer reaches the expanded panel, so expanding from
+    /// the menu or at startup is not undone by the next mouse move elsewhere.
+    private var pointerEnteredExpandedPanel = false
+    /// Side of the peek bubble that points at the rail.
+    private var peekTailEdge: Edge = .trailing
     private(set) var isDetached = false
     private(set) var attachment: SidebarEdge
     private var peekedRecordID: String?
@@ -457,6 +475,7 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
             dismissPeek()
         }
 
+        pointerEnteredExpandedPanel = false
         guard isExpanded != expanded else {
             reposition()
             return
@@ -600,11 +619,16 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
         hasPositionedPanel = true
     }
 
+    // macOS also moves the panel itself (display unplugged, resolution change); only a move
+    // with the left button down is a user drag.
+    private var isLeftMouseDown: Bool { NSEvent.pressedMouseButtons & 1 != 0 }
+
     func windowWillMove(_ notification: Notification) {
         guard let window = notification.object as? NSWindow,
               window === panel,
               !isPositioningPanel,
-              !isShuttingDown else { return }
+              !isShuttingDown,
+              isLeftMouseDown else { return }
         beginPanelDrag()
     }
 
@@ -613,6 +637,10 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
               window === panel,
               !isPositioningPanel,
               !isShuttingDown else { return }
+        guard isDraggingPanel || isLeftMouseDown else {
+            reposition()
+            return
+        }
         if !isDraggingPanel {
             beginPanelDrag()
         }
@@ -647,6 +675,7 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
 
         let rootView = PeekUsageView(
             record: record,
+            tailEdge: peekTailEdge,
             onExpand: { [weak self] in
                 Task { @MainActor [weak self] in
                     self?.setExpanded(true)
@@ -688,32 +717,38 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func installPointerMonitors() {
-        let eventMask: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown]
+    private static let pointerEvents: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown]
 
-        pointerMonitorState.localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: eventMask) { [weak self] event in
+    private func installPointerMonitors() {
+        // AppKit delivers monitor events on the main thread.
+        pointerMonitorState.localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: Self.pointerEvents) { [weak self] event in
             let isMouseUp = event.type == .leftMouseUp
-            Task { @MainActor [weak self] in
-                guard let self, !self.isShuttingDown else { return }
-                if isMouseUp {
-                    self.finishPanelDrag()
-                } else {
-                    self.handlePointerActivity()
-                }
-            }
+            MainActor.assumeIsolated { self?.handlePointerEvent(isMouseUp: isMouseUp) }
             return event
         }
+        updateGlobalPointerMonitor()
+    }
 
-        pointerMonitorState.globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: eventMask) { [weak self] event in
-            let isMouseUp = event.type == .leftMouseUp
-            Task { @MainActor [weak self] in
-                guard let self, !self.isShuttingDown else { return }
-                if isMouseUp {
-                    self.finishPanelDrag()
-                } else {
-                    self.handlePointerActivity()
-                }
+    /// Events in other apps only matter while something can collapse or a drag can end.
+    private func updateGlobalPointerMonitor() {
+        let needed = !isShuttingDown && (isExpanded || isPeeking || isDraggingPanel)
+        if needed, pointerMonitorState.globalEventMonitor == nil {
+            pointerMonitorState.globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: Self.pointerEvents) { [weak self] event in
+                let isMouseUp = event.type == .leftMouseUp
+                MainActor.assumeIsolated { self?.handlePointerEvent(isMouseUp: isMouseUp) }
             }
+        } else if !needed, let monitor = pointerMonitorState.globalEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            pointerMonitorState.globalEventMonitor = nil
+        }
+    }
+
+    private func handlePointerEvent(isMouseUp: Bool) {
+        guard !isShuttingDown else { return }
+        if isMouseUp {
+            finishPanelDrag()
+        } else {
+            handlePointerActivity()
         }
     }
 
@@ -722,8 +757,9 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
         if isExpanded {
             let hitFrame = panel.frame.insetBy(dx: -8, dy: -8)
             if hitFrame.contains(NSEvent.mouseLocation) {
+                pointerEnteredExpandedPanel = true
                 cancelPendingCollapse()
-            } else if pointerMonitorState.collapseTask == nil {
+            } else if pointerEnteredExpandedPanel, pointerMonitorState.collapseTask == nil {
                 scheduleCollapse()
             }
             return
@@ -844,6 +880,12 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
             gap: Metrics.peekGap
         )
         peekPanel.setFrame(peekFrame, display: true)
+
+        let tailEdge = SidebarFramePlacement.peekTailEdge(peek: peekFrame, panel: frame)
+        if tailEdge != peekTailEdge {
+            peekTailEdge = tailEdge
+            if isPeeking { updatePeekPanelContent() }
+        }
     }
 
     private var currentScreen: NSScreen? {

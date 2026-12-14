@@ -163,8 +163,10 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
         return isUsableForAuthorization(oauth)
     }
 
+    /// Runs on the main thread when cards are built, so it never touches the Keychain;
+    /// `fetch()` refreshes the cached Keychain login in the background.
     var isActive: Bool {
-        guard case let .success(oauth) = loadOAuthCredentials(),
+        guard case let .success(oauth) = loadOAuthCredentials(readKeychain: false),
               nonEmpty(oauth.accessToken) != nil else {
             return false
         }
@@ -277,7 +279,7 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
         }
     }
 
-    private func loadOAuthCredentials() -> Result<ClaudeOAuthCredentials, CredentialReadIssue> {
+    private func loadOAuthCredentials(readKeychain: Bool = true) -> Result<ClaudeOAuthCredentials, CredentialReadIssue> {
         let path = credentialsPath
         var readableFileWithoutOAuth = false
 
@@ -305,9 +307,9 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
         }
 
         // Claude Code rotates the token in Keychain; pick it up silently (never prompts).
-        if let data = keychainData(allowInteraction: false),
-           case let .success(oauth) = decodeKeychainCredentials(data),
-           isUsableForAuthorization(oauth) {
+        // An expired login is returned too, so fetch() says "expired" rather than asking for Keychain access.
+        if readKeychain, let data = keychainData(allowInteraction: false),
+           case let .success(oauth) = decodeKeychainCredentials(data) {
             credentialCache.store(data)
             return .success(oauth)
         }
@@ -392,6 +394,8 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
         return result as? Data
     }
 
+    private static let securityCLITimeout: TimeInterval = 5
+
     private static func readKeychainDataViaSecurityCLI(service: String) -> Data? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
@@ -400,8 +404,14 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         do { try process.run() } catch { return nil }
+        // A stalled `security` (for example on a Keychain unlock prompt) must not hold the
+        // Keychain lock, and with it every refresh, forever.
+        let pid = process.processIdentifier
+        let deadline = DispatchWorkItem { _ = Darwin.kill(pid, SIGKILL) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + securityCLITimeout, execute: deadline)
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        deadline.cancel()
         return process.terminationStatus == 0 && !data.isEmpty ? data : nil
     }
 

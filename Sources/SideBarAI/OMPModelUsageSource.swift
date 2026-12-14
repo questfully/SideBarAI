@@ -242,7 +242,8 @@ private struct OMPPinnedModelUsageEvent: Sendable {
     let estimatedCost: Double?
 }
 
-private struct ModelUsageAccumulator: Sendable {
+/// Sums one model's usage; shared by per-account reports and the consolidated Codex card.
+struct ModelUsageAccumulator: Sendable {
     private var requestCount = 0
     private var inputTokens = 0.0
     private var outputTokens = 0.0
@@ -253,18 +254,32 @@ private struct ModelUsageAccumulator: Sendable {
     private var hasCompleteCost = true
     private var isValid = true
 
-    mutating func add(_ event: OMPPinnedModelUsageEvent) {
-        let (nextRequestCount, requestOverflow) = requestCount.addingReportingOverflow(1)
+    fileprivate mutating func add(_ event: OMPPinnedModelUsageEvent) {
+        add(requests: 1, input: event.input, output: event.output, cacheRead: event.cacheRead,
+            cacheWrite: event.cacheWrite, total: event.total, cost: event.estimatedCost)
+    }
+
+    mutating func add(_ summary: ModelUsageSummary) {
+        add(requests: summary.requestCount, input: summary.inputTokens, output: summary.outputTokens,
+            cacheRead: summary.cacheReadTokens, cacheWrite: summary.cacheWriteTokens,
+            total: summary.totalTokens, cost: summary.estimatedCost)
+    }
+
+    private mutating func add(
+        requests: Int, input: Double, output: Double, cacheRead: Double,
+        cacheWrite: Double, total: Double, cost: Double?
+    ) {
+        let (nextRequestCount, requestOverflow) = requestCount.addingReportingOverflow(requests)
         guard !requestOverflow else {
             isValid = false
             return
         }
 
-        let nextInputTokens = inputTokens + event.input
-        let nextOutputTokens = outputTokens + event.output
-        let nextCacheReadTokens = cacheReadTokens + event.cacheRead
-        let nextCacheWriteTokens = cacheWriteTokens + event.cacheWrite
-        let nextTotalTokens = totalTokens + event.total
+        let nextInputTokens = inputTokens + input
+        let nextOutputTokens = outputTokens + output
+        let nextCacheReadTokens = cacheReadTokens + cacheRead
+        let nextCacheWriteTokens = cacheWriteTokens + cacheWrite
+        let nextTotalTokens = totalTokens + total
         guard nextInputTokens.isFinite, nextInputTokens >= 0,
               nextOutputTokens.isFinite, nextOutputTokens >= 0,
               nextCacheReadTokens.isFinite, nextCacheReadTokens >= 0,
@@ -281,7 +296,7 @@ private struct ModelUsageAccumulator: Sendable {
         cacheWriteTokens = nextCacheWriteTokens
         totalTokens = nextTotalTokens
 
-        if let cost = event.estimatedCost {
+        if let cost {
             let nextEstimatedCost = estimatedCost + cost
             guard nextEstimatedCost.isFinite, nextEstimatedCost >= 0 else {
                 isValid = false

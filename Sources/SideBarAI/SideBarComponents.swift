@@ -97,8 +97,37 @@ struct UsageMeterBar: View {
     }
 }
 
+extension UsageSnapshot {
+    /// Callers sit inside `TimelineView(.everyMinute)` so the label ages between refreshes.
+    var updatedLabel: String {
+        let seconds = Date().timeIntervalSince(updatedAt)
+        guard seconds.isFinite else { return "Updated a long time ago" }
+        if seconds < 60 { return "Updated just now" }
+        guard let minutes = UsageNumberFormatter.truncatedInteger(seconds / 60) else {
+            return "Updated a long time ago"
+        }
+        return minutes == 1 ? "Updated 1 min ago" : "Updated \(minutes) min ago"
+    }
+}
+
 extension UsageWindow {
-    /// Compact countdown such as "Resets in 4h 15m".
+    /// Shared by the cards and the menu bar so both show the same value.
+    var usageValueLabel: String {
+        if let percentage = percentUsed,
+           let formatted = UsageNumberFormatter.roundedIntegerString(percentage) {
+            return "\(formatted)% used"
+        }
+        let formatted: String?
+        switch unit {
+        case .tokens: formatted = UsageNumberFormatter.roundedIntegerString(used).map { "\($0) tokens" }
+        case .requests: formatted = UsageNumberFormatter.roundedIntegerString(used).map { "\($0) requests" }
+        case .currency: formatted = UsageNumberFormatter.currencyString(used)
+        case .percent: return "Usage reported"
+        }
+        return formatted ?? "Usage unavailable"
+    }
+
+    /// Compact countdown such as "Resets in 4h 15m". Show it inside `TimelineView(.everyMinute)`.
     var resetCountdownLabel: String {
         guard let resetDate else { return "No reset time reported" }
         let seconds = resetDate.timeIntervalSinceNow

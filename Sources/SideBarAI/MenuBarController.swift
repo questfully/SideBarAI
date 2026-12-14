@@ -19,6 +19,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let lastCheckedItem: NSMenuItem
     private var accountItems: [NSMenuItem]
     private let refreshItem: NSMenuItem
+    private let updatesItem = NSMenuItem()
     private var isMenuOpen = false
     private let relativeTime = RelativeDateTimeFormatter()
 
@@ -97,7 +98,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(refreshItem)
         menu.addItem(settingsItem)
-        menu.addItem(AppUpdates.shared.menuItem())
+        AppUpdates.shared.configure(updatesItem)
+        menu.addItem(updatesItem)
         menu.addItem(.separator())
         menu.addItem(quitItem)
         statusItem.menu = menu
@@ -113,6 +115,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        updatesItem.isEnabled = AppUpdates.shared.canCheckForUpdates
         updateMenuTitles(for: store.presentationRecords)
     }
 
@@ -348,36 +351,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 return snapshot.hasModelUsage ? "Local usage available · quota unavailable" : "No usage data"
             }
 
-            var quota = "\(window.label): \(usageValue(for: window))"
+            var quota = "\(window.label): \(window.usageValueLabel)"
             if let resetDate = window.resetDate {
                 quota += " · resets \(relativeTime.localizedString(for: resetDate, relativeTo: Date()))"
             }
             return quota
-        }
-    }
-
-    private func usageValue(for window: UsageWindow) -> String {
-        if let percentage = window.percentUsed,
-           let formatted = UsageNumberFormatter.roundedIntegerString(percentage) {
-            return "\(formatted)% used"
-        }
-
-        guard window.used.isFinite else { return "Usage unavailable" }
-        switch window.unit {
-        case .tokens:
-            guard let formatted = UsageNumberFormatter.roundedIntegerString(window.used) else {
-                return "Usage unavailable"
-            }
-            return "\(formatted) tokens"
-        case .requests:
-            guard let formatted = UsageNumberFormatter.roundedIntegerString(window.used) else {
-                return "Usage unavailable"
-            }
-            return "\(formatted) requests"
-        case .currency:
-            return String(format: "$%.2f", window.used)
-        case .percent:
-            return "Usage reported"
         }
     }
 

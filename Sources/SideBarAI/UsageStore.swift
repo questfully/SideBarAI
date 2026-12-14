@@ -503,6 +503,14 @@ final class UsageStore {
                         guard let index = self.records.firstIndex(where: { $0.recordID == result.recordID }) else {
                             continue
                         }
+                        // A fetch can pick up new credentials; re-read the cheap, cached status.
+                        if let adapterIndex = self.adapterRecordIDs.firstIndex(of: result.recordID) {
+                            let adapter = self.adapters[adapterIndex]
+                            self.records[index] = Self.makeRecord(
+                                from: adapter, recordID: result.recordID,
+                                enabled: self.isProviderEnabled(adapter.provider)
+                            )
+                        }
                         self.records[index].state = result.state
                         self.synchronizeClaudeKeychainAuthorization()
                     case .discarded:

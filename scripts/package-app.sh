@@ -27,7 +27,8 @@ done
 codesign --force --sign - "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
 codesign --force --sign - --identifier com.icelemontees.SideBarAI "$APP_BUNDLE"
 "$APP_BUNDLE/Contents/MacOS/SideBarAI" --update-selftest
-if [[ "$CONFIG" == release ]]; then
+# Publishing notarizes and pushes a public release, so it happens only when asked for.
+if [[ "$CONFIG" == release && "${SIDEBARAI_PUBLISH:-}" == 1 ]]; then
     rtk proxy python3 scripts/release.py "$APP_BUNDLE" "$DESTINATION/SideBarAI.app"
 else
     mkdir -p "$DESTINATION"
@@ -36,5 +37,5 @@ else
         rm -rf "$DESTINATION/SideBarAI.app"
     fi
     ditto "$APP_BUNDLE" "$DESTINATION/SideBarAI.app"
-    echo "Local debug app: $DESTINATION/SideBarAI.app (not for distribution)"
+    echo "Local $CONFIG app: $DESTINATION/SideBarAI.app (ad-hoc signed, not for distribution)"
 fi

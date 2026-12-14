@@ -476,6 +476,7 @@ private struct CompactProviderIndicator: View {
 @MainActor
 struct PeekUsageView: View {
     let record: ProviderRecord
+    let tailEdge: Edge
     let onExpand: () -> Void
     let onHoverChange: (Bool) -> Void
     @Environment(\.sideBarLiquidGlassEnabled) private var usesLiquidGlass
@@ -504,7 +505,7 @@ struct PeekUsageView: View {
         [snapshot?.savedResetLabel, snapshot?.subscriptionRenewalLabel()].compactMap { $0 }
     }
 
-    private var panelShape: some Shape { ChatBubbleShape() }
+    private var panelShape: some Shape { ChatBubbleShape(tailEdge: tailEdge) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -573,9 +574,8 @@ struct PeekUsageView: View {
             .padding(.top, 2)
             .accessibilityLabel("Open full usage dashboard")
         }
-        .padding(.leading, 16)
-        .padding(.trailing, 16 + ChatBubbleShape.tailWidth)
-        .padding(.vertical, 16)
+        .padding(16)
+        .padding(Edge.Set(tailEdge), ChatBubbleShape.tailWidth)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .background {
             if usesLiquidGlass {
@@ -659,14 +659,14 @@ private struct PeekModelCostRow: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(accent)
             VStack(alignment: .leading, spacing: 1) {
-                Text(tokenLine)
+                Text(snapshot.modelTokenLine ?? "No account-linked records")
                     .foregroundStyle(SideBarTheme.secondaryText)
                 Text("Local OMP · \(OMPModelUsageSource.lookbackLabel)")
                     .foregroundStyle(SideBarTheme.mutedText)
             }
             .lineLimit(1)
             Spacer(minLength: 4)
-            Text(costLabel)
+            Text(snapshot.modelCostLabel ?? "Unavailable")
                 .font(SideBarTheme.body.weight(.semibold))
                 .foregroundStyle(snapshot.pricedModelCost == nil ? SideBarTheme.mutedText : accent)
                 .monospacedDigit()
@@ -679,79 +679,51 @@ private struct PeekModelCostRow: View {
         .accessibilityElement(children: .combine)
     }
 
-    private var tokenLine: String {
-        guard let tokens = snapshot.totalModelTokens,
-              let formatted = UsageNumberFormatter.compactTokenString(tokens) else {
-            return "No account-linked records"
-        }
-        let count = snapshot.modelUsage.count
-        return "\(formatted) tokens · \(count) \(count == 1 ? "model" : "models")"
-    }
-
-    private var costLabel: String {
-        guard let cost = snapshot.pricedModelCost,
-              let formatted = UsageNumberFormatter.currencyString(cost) else { return "—" }
-        // Unpriced models only add cost, so a partial subtotal is a floor.
-        return "\(snapshot.hasUnpricedModelUsage ? "≥" : "≈") \(formatted)"
-    }
 }
 
 
 private struct ChatBubbleShape: Shape {
     static let tailWidth: CGFloat = 10
 
+    let tailEdge: Edge
     let cornerRadius: CGFloat = 24
     let tailHeight: CGFloat = 18
 
     func path(in rect: CGRect) -> Path {
-        let bodyRect = CGRect(
-            x: rect.minX,
-            y: rect.minY,
-            width: max(0, rect.width - Self.tailWidth),
-            height: rect.height
-        )
-        let radius = min(cornerRadius, min(bodyRect.width, bodyRect.height) / 2)
-        let tailCenter = bodyRect.midY
-        var path = Path()
-
-        path.move(to: CGPoint(x: bodyRect.minX + radius, y: bodyRect.minY))
-        path.addLine(to: CGPoint(x: bodyRect.maxX - radius, y: bodyRect.minY))
-        path.addArc(
-            center: CGPoint(x: bodyRect.maxX - radius, y: bodyRect.minY + radius),
-            radius: radius,
-            startAngle: .degrees(-90),
-            endAngle: .degrees(0),
-            clockwise: false
-        )
-        path.addLine(to: CGPoint(x: bodyRect.maxX, y: tailCenter - tailHeight / 2))
-        path.addLine(to: CGPoint(x: rect.maxX, y: tailCenter))
-        path.addLine(to: CGPoint(x: bodyRect.maxX, y: tailCenter + tailHeight / 2))
-        path.addLine(to: CGPoint(x: bodyRect.maxX, y: bodyRect.maxY - radius))
-        path.addArc(
-            center: CGPoint(x: bodyRect.maxX - radius, y: bodyRect.maxY - radius),
-            radius: radius,
-            startAngle: .degrees(0),
-            endAngle: .degrees(90),
-            clockwise: false
-        )
-        path.addLine(to: CGPoint(x: bodyRect.minX + radius, y: bodyRect.maxY))
-        path.addArc(
-            center: CGPoint(x: bodyRect.minX + radius, y: bodyRect.maxY - radius),
-            radius: radius,
-            startAngle: .degrees(90),
-            endAngle: .degrees(180),
-            clockwise: false
-        )
-        path.addLine(to: CGPoint(x: bodyRect.minX, y: bodyRect.minY + radius))
-        path.addArc(
-            center: CGPoint(x: bodyRect.minX + radius, y: bodyRect.minY + radius),
-            radius: radius,
-            startAngle: .degrees(180),
-            endAngle: .degrees(270),
-            clockwise: false
-        )
-        path.closeSubpath()
-        return path
+        let w = Self.tailWidth
+        let half = tailHeight / 2
+        var body = rect
+        let tip: CGPoint
+        let base: (CGPoint, CGPoint)
+        // The base sits 1pt inside the body so the union has no seam.
+        switch tailEdge {
+        case .trailing:
+            body.size.width -= w
+            tip = CGPoint(x: rect.maxX, y: rect.midY)
+            base = (CGPoint(x: body.maxX - 1, y: rect.midY - half), CGPoint(x: body.maxX - 1, y: rect.midY + half))
+        case .leading:
+            body.origin.x += w
+            body.size.width -= w
+            tip = CGPoint(x: rect.minX, y: rect.midY)
+            base = (CGPoint(x: body.minX + 1, y: rect.midY - half), CGPoint(x: body.minX + 1, y: rect.midY + half))
+        case .top:
+            body.origin.y += w
+            body.size.height -= w
+            tip = CGPoint(x: rect.midX, y: rect.minY)
+            base = (CGPoint(x: rect.midX - half, y: body.minY + 1), CGPoint(x: rect.midX + half, y: body.minY + 1))
+        case .bottom:
+            body.size.height -= w
+            tip = CGPoint(x: rect.midX, y: rect.maxY)
+            base = (CGPoint(x: rect.midX - half, y: body.maxY - 1), CGPoint(x: rect.midX + half, y: body.maxY - 1))
+        }
+        body = body.standardized
+        let radius = max(0, min(cornerRadius, min(body.width, body.height) / 2))
+        var tail = Path()
+        tail.move(to: base.0)
+        tail.addLine(to: tip)
+        tail.addLine(to: base.1)
+        tail.closeSubpath()
+        return Path(roundedRect: body, cornerRadius: radius, style: .circular).union(tail)
     }
 }
 
@@ -885,17 +857,19 @@ private struct PeekUsageDetails: View {
                 .monospacedDigit()
 
             if window.resetDate != nil {
-                Text(window.resetCountdownLabel)
-                    .font(.system(size: 9, weight: .medium, design: .rounded))
-                    .foregroundStyle(SideBarTheme.secondaryText)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                if let clock = window.resetClockLabel {
-                    Text(clock)
+                TimelineView(.everyMinute) { _ in
+                    Text(window.resetCountdownLabel)
                         .font(.system(size: 9, weight: .medium, design: .rounded))
-                        .foregroundStyle(SideBarTheme.mutedText)
+                        .foregroundStyle(SideBarTheme.secondaryText)
+                        .monospacedDigit()
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    if let clock = window.resetClockLabel {
+                        Text(clock)
+                            .font(.system(size: 9, weight: .medium, design: .rounded))
+                            .foregroundStyle(SideBarTheme.mutedText)
+                            .lineLimit(1)
+                    }
                 }
             }
         }

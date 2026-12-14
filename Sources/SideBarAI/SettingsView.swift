@@ -586,9 +586,11 @@ struct SettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
         case let .usage(snapshot):
             VStack(alignment: .leading, spacing: 3) {
-                Text(updatedLabel(snapshot.updatedAt))
-                    .font(.system(size: 11, design: .rounded))
-                    .foregroundStyle(.secondary)
+                TimelineView(.everyMinute) { _ in
+                    Text(snapshot.updatedLabel)
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundStyle(.secondary)
+                }
                 if snapshot.hasModelUsage,
                    let detail = snapshot.modelUsageDetail {
                     Text(detail)
@@ -635,12 +637,5 @@ struct SettingsView: View {
         case .antigravity:
             "Antigravity CLI (agy) manages credentials in macOS Keychain"
         }
-    }
-
-    private func updatedLabel(_ date: Date) -> String {
-        let seconds = max(0, Date().timeIntervalSince(date))
-        if seconds < 60 { return "Updated just now" }
-        let minutes = Int(seconds / 60)
-        return minutes == 1 ? "Updated 1 minute ago" : "Updated \(minutes) minutes ago"
     }
 }

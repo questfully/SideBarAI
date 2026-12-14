@@ -51,11 +51,31 @@ struct AdapterRegressionTests {
             keychainReader: { _ in Data(#"{"claudeAiOauth":{"accessToken":"keychain-token"}}"#.utf8) }
         )
 
-        #expect(adapter.isActive)
+        // isActive runs on the main thread and never reads the Keychain; fetch() caches the login.
+        #expect(!adapter.isActive)
         guard case .usage = await adapter.fetch() else {
             Issue.record("Expected Keychain login to win over an empty file token")
             return
         }
+        #expect(adapter.isActive)
+    }
+
+    @Test
+    func expiredKeychainLoginSaysExpiredNotAuthorizationRequired() async throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let defaults = try #require(UserDefaults(suiteName: "claude-expired-\(UUID().uuidString)"))
+        defaults.set(true, forKey: "SideBarAI.claudeKeychainAccessEnabled")
+        let adapter = ClaudeUsageAdapter(
+            credentials: LocalCredentialReader(homeDirectoryURL: home),
+            defaults: defaults,
+            keychainReader: { _ in Data(#"{"claudeAiOauth":{"accessToken":"old","expiresAt":1000}}"#.utf8) }
+        )
+        guard case let .unavailable(message) = await adapter.fetch() else {
+            Issue.record("Expected an expired login to be unavailable")
+            return
+        }
+        #expect(message.contains("expired"))
     }
 
     @Test

@@ -345,7 +345,8 @@ private struct ModelUsageSummaryView: View {
     private var costSummary: String {
         guard let cost = snapshot.pricedModelCost,
               let formatted = UsageNumberFormatter.currencyString(cost) else { return "Unavailable" }
-        return "≈ \(formatted)"
+        // Unpriced models only add cost, so a partial subtotal is a floor.
+        return "\(snapshot.hasUnpricedModelUsage ? "≥" : "≈") \(formatted)"
     }
 }
 

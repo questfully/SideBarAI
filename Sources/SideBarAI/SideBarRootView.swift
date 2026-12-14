@@ -691,7 +691,8 @@ private struct PeekModelCostRow: View {
     private var costLabel: String {
         guard let cost = snapshot.pricedModelCost,
               let formatted = UsageNumberFormatter.currencyString(cost) else { return "—" }
-        return "≈ \(formatted)"
+        // Unpriced models only add cost, so a partial subtotal is a floor.
+        return "\(snapshot.hasUnpricedModelUsage ? "≥" : "≈") \(formatted)"
     }
 }
 

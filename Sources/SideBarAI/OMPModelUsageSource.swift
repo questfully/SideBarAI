@@ -383,6 +383,7 @@ private struct OMPTokenUsagePayload: Decodable, Sendable {
     let cacheRead: FlexibleDouble?
     let cacheWrite: FlexibleDouble?
     let totalTokens: FlexibleDouble?
+    let oneHourCacheWrite: FlexibleDouble?
 
     private enum CodingKeys: String, CodingKey {
         case input
@@ -390,7 +391,10 @@ private struct OMPTokenUsagePayload: Decodable, Sendable {
         case cacheRead
         case cacheWrite
         case totalTokens
+        case cttl
     }
+
+    private enum CacheTTLKeys: String, CodingKey { case ephemeral1h }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -399,6 +403,8 @@ private struct OMPTokenUsagePayload: Decodable, Sendable {
         cacheRead = try? container.decode(FlexibleDouble.self, forKey: .cacheRead)
         cacheWrite = try? container.decode(FlexibleDouble.self, forKey: .cacheWrite)
         totalTokens = try? container.decode(FlexibleDouble.self, forKey: .totalTokens)
+        oneHourCacheWrite = try? container.nestedContainer(keyedBy: CacheTTLKeys.self, forKey: .cttl)
+            .decode(FlexibleDouble.self, forKey: .ephemeral1h)
     }
 
     var inputValue: Double { nonNegative(input?.value) }
@@ -430,7 +436,8 @@ private struct OMPTokenUsagePayload: Decodable, Sendable {
             // OMP's service tier records only OpenAI speed; Claude assumes standard speed.
             return ClaudeModelPricing.estimate(
                 modelID: modelID, input: input, output: output,
-                cacheRead: cacheRead, cacheWrite: cacheWrite
+                cacheRead: cacheRead, cacheWrite: cacheWrite,
+                oneHourCacheWrite: oneHourCacheWrite?.value ?? 0
             )
         }
     }

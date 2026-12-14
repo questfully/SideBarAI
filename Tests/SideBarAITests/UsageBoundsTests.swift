@@ -340,7 +340,7 @@ struct UsageBoundsTests {
         let report = await OMPModelUsageSource(sessionsDirectory: root).report(for: identity, now: now)
         let summary = try #require(report.summaries.first { $0.modelID == "gpt-6-astra" })
         #expect(summary.requestCount == 5)
-        #expect(abs((summary.estimatedCost ?? -1) - 0.136) < 1e-12)
+        #expect(abs((summary.estimatedCost ?? -1) - 0.119) < 1e-12)
         #expect(report.summaries.first { $0.modelID == "gpt-5.6-sol" }?.estimatedCost == nil)
     }
 
@@ -354,11 +354,7 @@ struct UsageBoundsTests {
     }
 
     @Test
-    func codexLongContextIncludesCachedPromptAndExemptsAstra() throws {
-        let boundary = try #require(CodexModelPricing.estimate(
-            modelID: "gpt-5.6-sol", input: 1_000, output: 100,
-            cacheRead: 271_000, cacheWrite: 0, serviceTier: .standard
-        ))
+    func codexChatGPTSignInHasNoLongContextSurcharge() throws {
         let long = try #require(CodexModelPricing.estimate(
             modelID: "gpt-5.6-sol", input: 1_000, output: 100,
             cacheRead: 271_001, cacheWrite: 0, serviceTier: .standard
@@ -367,8 +363,7 @@ struct UsageBoundsTests {
             modelID: "gpt-6-astra", input: 1_000, output: 100,
             cacheRead: 271_001, cacheWrite: 0, serviceTier: .standard
         ))
-        #expect(abs(boundary - 0.1144) < 1e-12)
-        #expect(abs(long - 0.2278008) < 1e-12)
+        #expect(abs(long - 0.1435005) < 1e-12)
         #expect(abs(astra - 0.286001) < 1e-12)
     }
 
@@ -382,7 +377,7 @@ struct UsageBoundsTests {
             modelID: "gpt-5.4", input: 1_000, output: 500,
             cacheRead: 200, cacheWrite: 0, serviceTier: .fast
         ))
-        #expect(abs(luna - 0.00201) < 1e-12)
+        #expect(abs(luna - 0.001608) < 1e-12)
         #expect(abs(older - 0.0201) < 1e-12)
     }
 
@@ -409,8 +404,31 @@ struct UsageBoundsTests {
         ))
         #expect(abs(opus - 0.026) < 1e-12)
         #expect(abs(datedHaiku - 0.0015) < 1e-12)
-        #expect(ClaudeModelPricing.estimate(modelID: "claude-sonnet-5-5", input: 100, output: 10,
+        #expect(ClaudeModelPricing.estimate(modelID: "claude-haiku-5-5", input: 100, output: 10,
             cacheRead: 0, cacheWrite: 0) == nil)
+    }
+
+    @Test
+    func claudeOneHourCacheWritesFromOMPCostTwiceInput() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("SideBarAI-cttl-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let identity = OMPAccountIdentity(provider: "anthropic", accountID: "cttl")
+        let pin = try #require(identity.credentialPinHash)
+        let records = [
+            #"{"type":"credential_pin","provider":"anthropic","hash":"\#(pin)"}"#,
+            ompMessage(provider: "anthropic", modelID: "claude-fable-5-2", timestamp: now,
+                usage: #"{"input":4,"output":258,"cacheRead":0,"cacheWrite":56344,"totalTokens":56606,"cttl":{"ephemeral1h":56344}}"#),
+            ompMessage(provider: "anthropic", modelID: "claude-opus-5-5", timestamp: now,
+                usage: #"{"input":0,"output":0,"cacheRead":0,"cacheWrite":1000000,"totalTokens":1000000}"#)
+        ].joined(separator: "\n")
+        try Data(records.utf8).write(to: root.appendingPathComponent("session.jsonl"))
+        let report = await OMPModelUsageSource(sessionsDirectory: root).report(for: identity, now: now)
+        // Matches the $0.911856 OMP recorded for this real Fable 5.2 request.
+        #expect(abs((report.summaries.first { $0.modelID == "claude-fable-5-2" }?.estimatedCost ?? -1) - 0.911856) < 1e-12)
+        // No TTL recorded: 5-minute rate.
+        #expect(abs((report.summaries.first { $0.modelID == "claude-opus-5-5" }?.estimatedCost ?? -1) - 5) < 1e-12)
     }
 
     @Test

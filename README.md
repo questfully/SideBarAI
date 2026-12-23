@@ -2,7 +2,10 @@
 
 SideBarAI shows how much of your AI quotas is used, and whether the rest will last until they reset. It lives in the macOS menu bar with a small rail on a screen edge: point at it for details, click it for the dashboard.
 
-<img src="docs/images/dashboard.png" alt="The dashboard: quotas for Claude, Codex and GitHub Copilot with their pace, an account that needs a new sign-in, and what was used on this Mac" width="368">
+<p>
+<img src="docs/images/dashboard.png" alt="The dashboard: Claude and Codex quotas with their pace, a chart of a Codex quota that runs out early, and what was used on this Mac" width="368">
+<img src="docs/images/rail.png" alt="The rail on the screen edge, with the details that appear while the pointer rests on Claude" width="374">
+</p>
 
 It needs macOS 14 or newer on Apple silicon.
 
@@ -65,12 +68,13 @@ Costs are what the same usage would cost at published API prices. They are not y
 - Cached input, 5-minute and 1-hour cache writes, fast mode and US-only inference are priced when the log records them. Batch discounts, tool fees, regional surcharges and contract discounts are not included.
 - Other providers use the cost OMP recorded.
 - A request without a published price is counted but not priced. The total then reads "≥ $918" instead of "≈ $918".
+- A forked or resumed session copies earlier requests into its own log. Each request counts once.
 - Requests are matched to accounts by what the log records. Claude Code does not record the account, so its logs count towards the login of their folder. Requests without any trace of an account appear only in the totals and in Usage Insights.
 
 ## Privacy
 
 - Nothing leaves this Mac except the usage checks themselves, made by OMP, by `agy`, or by SideBarAI to Anthropic with Claude Code's login.
-- From the logs only token counts, times, model names and folder names are kept. Message text is skipped. The result is a cache at `~/Library/Caches/com.icelemontees.SideBarAI/local-usage.plist` that only you can read. Turn off **Count usage on this Mac** in Settings to stop reading the logs and delete it.
+- From the logs only token counts, times, model names and folder names are kept, with the paths of the log files and the IDs of the accounts that made the requests. Message text is skipped. The result is a cache at `~/Library/Caches/com.icelemontees.SideBarAI/local-usage.plist` that only you can read. Turn off **Count usage on this Mac** in Settings to stop reading the logs and delete it.
 - The macOS Keychain is read only after you choose **Use Keychain** in Settings, and only for Claude Code's login. Checks in the background never show a password prompt. Claude Code keeps its login in the login keychain, so this uses older Security calls that Apple marks as deprecated.
 - Update checks happen only when you choose **Check for Updates…**.
 
@@ -89,10 +93,11 @@ swift test
 swift build -c release
 ```
 
-Tests use invented accounts and temporary folders, never real logins. To render every view with invented data, for a visual check or for the pictures above:
+Tests use invented accounts and temporary folders, never real logins. To render every view with invented data for a visual check, or only the pictures above:
 
 ```sh
 SIDEBARAI_SCREENSHOTS=/tmp/shots swift test --filter Screenshots
+SIDEBARAI_SCREENSHOTS=docs/images swift test --filter Screenshots/readme
 ```
 
 `bash scripts/package-app.sh release` makes `dist/SideBarAI.app` for this Mac without installing it.

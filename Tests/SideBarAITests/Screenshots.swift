@@ -11,6 +11,31 @@ struct Screenshots {
     private let folder = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SIDEBARAI_SCREENSHOTS"] ?? "/tmp")
     private let now = Date()
 
+    /// The pictures in the README: SIDEBARAI_SCREENSHOTS=docs/images swift test --filter Screenshots/readme
+    @Test
+    func readme() async throws {
+        let demo = try await Demo(accounts: Array(Demo.typical(now).prefix(2)))
+        defer { demo.cleanUp() }
+        // The click opens the chart of the Codex quota that runs out early.
+        try await dashboard(demo.store, name: "dashboard", appearance: .darkAqua, clicking: [CGPoint(x: 120, y: 500)])
+        let insights = InsightsView(store: demo.store)
+        try save(await render(insights, size: CGSize(width: 760, height: 560), appearance: .darkAqua, isWindow: true), "insights")
+
+        let model = SidebarModel(edge: .right)
+        let metrics = RailMetrics(isSlim: false, isHorizontal: false, tiles: 2)
+        let peek = PeekView(
+            store: demo.store, recordID: "claude", tail: PeekTail(edge: .trailing, position: 0.3), onOpen: {}, onHover: { _ in }
+        )
+        let height = NSHostingController(rootView: peek).sizeThatFits(in: CGSize(width: 300, height: 1_000)).height
+        let rail = HStack(alignment: .top, spacing: 10) {
+            peek.frame(height: height)
+            SidebarRootView(store: demo.store, model: model)
+                .frame(width: metrics.size.width, height: metrics.size.height)
+                .padding(.top, 40)
+        }
+        try save(await render(rail, size: CGSize(width: 310 + metrics.size.width, height: height), appearance: .darkAqua), "rail")
+    }
+
     @Test
     func sidebar() async throws {
         let demo = try await Demo(accounts: Demo.typical(now))

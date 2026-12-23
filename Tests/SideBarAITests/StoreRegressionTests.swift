@@ -699,18 +699,6 @@ private struct RegressionAdapter: UsageProviderAdapter {
     }
 }
 
-private actor FetchCounter {
-    private var count = 0
-
-    func increment() {
-        count += 1
-    }
-
-    func value() -> Int {
-        count
-    }
-}
-
 private struct CountingRegressionAdapter: UsageProviderAdapter {
     let provider: Provider = .chatgpt
     let counter: FetchCounter

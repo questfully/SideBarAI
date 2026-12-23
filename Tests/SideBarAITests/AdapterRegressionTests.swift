@@ -249,13 +249,6 @@ struct AdapterRegressionTests {
         )
         try Data(string.utf8).write(to: url)
     }
-
-    private func fixtureSession(_ fixtures: [String: String]) -> URLSession {
-        AdapterFixtureURLProtocol.fixtures = fixtures.mapValues { Data($0.utf8) }
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [AdapterFixtureURLProtocol.self]
-        return URLSession(configuration: configuration)
-    }
 }
 
 private struct AntigravityFixtureRunner: UsageCommandRunning {
@@ -277,36 +270,4 @@ private final class RecordingKeychainReader: @unchecked Sendable {
     init(data: Data?) {
         self.data = data
     }
-}
-
-private final class AdapterFixtureURLProtocol: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) static var fixtures: [String: Data] = [:]
-
-    override class func canInit(with request: URLRequest) -> Bool {
-        true
-    }
-
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
-        request
-    }
-
-    override func startLoading() {
-        guard let url = request.url,
-              let data = Self.fixtures[url.path],
-              let response = HTTPURLResponse(
-                url: url,
-                statusCode: 200,
-                httpVersion: "HTTP/1.1",
-                headerFields: ["Content-Type": "application/json"]
-              ) else {
-            client?.urlProtocol(self, didFailWithError: URLError(.fileDoesNotExist))
-            return
-        }
-
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: data)
-        client?.urlProtocolDidFinishLoading(self)
-    }
-
-    override func stopLoading() {}
 }

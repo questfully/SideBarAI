@@ -278,7 +278,9 @@ struct QuotaAlertEvaluator {
                 let key = Self.windowKey(record: record, window: window)
                 activeKeys.insert(key)
 
-                let event = updateCycle(key: key, window: window, percent: percent, rules: rules, now: now)
+                let event = updateCycle(
+                    key: key, window: window, percent: percent, rules: rules, readAt: snapshot.updatedAt, now: now
+                )
                 guard let event else { continue }
                 let text = Self.text(for: event, provider: record.provider, window: window, percent: percent, now: now)
                 if let alert = enqueue(event, key: key, resetDate: window.resetDate, account: account, text: text) {
@@ -357,6 +359,7 @@ struct QuotaAlertEvaluator {
         window: UsageWindow,
         percent: Double,
         rules: AlertRules,
+        readAt: Date,
         now: Date
     ) -> Event? {
         let stored = state.windows[key]
@@ -373,8 +376,9 @@ struct QuotaAlertEvaluator {
         cycle.thresholds = cycle.thresholds.filter { percent >= Double($0) }
         if percent >= 90 {
             cycle.wasNearlyUsedUp = true
-        } else if percent < 50, !rules.onReset {
-            cycle.wasNearlyUsedUp = false
+        } else if percent < 50, cycle.wasNearlyUsedUp {
+            cycle.forecastSent = false
+            if !rules.onReset { cycle.wasNearlyUsedUp = false }
         }
 
         if cycle != stored {
@@ -387,7 +391,7 @@ struct QuotaAlertEvaluator {
             return .thresholds(crossed)
         }
         if rules.onForecast, !cycle.forecastSent, percent >= 50,
-           let runsOutAt = UsagePace(window, now: now)?.runsOutAt,
+           let runsOutAt = UsagePace(window, readAt: readAt)?.runsOutAt, runsOutAt > now,
            let resetDate = window.resetDate,
            let period = window.periodSeconds,
            resetDate.timeIntervalSince(runsOutAt) >= period / 10 {
@@ -440,8 +444,13 @@ struct QuotaAlertEvaluator {
             record.recordID,
             window.id,
             window.unit.rawValue,
-            window.periodSeconds.map { String($0) } ?? "none"
+            window.periodSeconds.map(periodKey) ?? "none"
         ].joined(separator: separator)
+    }
+
+    /// The name where there is one, because months differ in length.
+    private static func periodKey(_ seconds: Double) -> String {
+        UsageWindow.periodLabel(seconds: seconds) ?? String(seconds)
     }
 
     private static func text(
@@ -509,7 +518,17 @@ struct QuotaAlertEvaluator {
 
     private static func decodeState(_ data: Data) -> PersistedState? {
         let decoder = JSONDecoder()
-        if let state = try? decoder.decode(PersistedState.self, from: data) { return state }
+        if var state = try? decoder.decode(PersistedState.self, from: data) {
+            for (key, cycle) in state.windows.sorted(by: { $0.value.updatedAt < $1.value.updatedAt }) {
+                guard let split = key.lastIndex(of: "\u{1F}"),
+                      let seconds = Double(key[key.index(after: split)...]) else { continue }
+                let normalized = String(key[...split]) + periodKey(seconds)
+                guard normalized != key else { continue }
+                state.windows.removeValue(forKey: key)
+                state.merge(cycle, for: normalized)
+            }
+            return state
+        }
         guard let legacy = try? decoder.decode(LegacyState.self, from: data) else { return nil }
 
         // 1.0 kept one entry per reset date, which was the last part of its key. The newest one counts.
@@ -519,16 +538,9 @@ struct QuotaAlertEvaluator {
             var parts = String(decoding: keyData, as: UTF8.self).components(separatedBy: separator)
             guard parts.count == 6 else { continue }
             let resetDate = Double(parts.removeLast()).map { Date(timeIntervalSince1970: $0) }
-            let key = parts.joined(separator: separator)
-
-            var cycle = StoredCycle(resetDate: resetDate)
-            if let stored = state.windows[key], stored.covers(resetDate) {
-                cycle = stored
-                cycle.resetDate = stored.resetDate ?? resetDate
-            }
-            cycle.thresholds.formUnion(old.thresholds)
-            cycle.updatedAt = old.updatedAt
-            state.windows[key] = cycle
+            if let seconds = Double(parts[4]) { parts[4] = periodKey(seconds) }
+            let cycle = StoredCycle(resetDate: resetDate, thresholds: old.thresholds, updatedAt: old.updatedAt)
+            state.merge(cycle, for: parts.joined(separator: separator))
         }
         return state
     }
@@ -551,6 +563,20 @@ struct QuotaAlertEvaluator {
         var windows: [String: StoredCycle] = [:]
         /// Expiry last announced for each account.
         var savedResets: [String: Date] = [:]
+
+        mutating func merge(_ cycle: StoredCycle, for key: String) {
+            var latest = cycle
+            if var other = windows[key] {
+                if other.updatedAt > latest.updatedAt { swap(&latest, &other) }
+                if latest.covers(other.resetDate) {
+                    latest.resetDate = latest.resetDate ?? other.resetDate
+                    latest.thresholds.formUnion(other.thresholds)
+                    latest.forecastSent = latest.forecastSent || other.forecastSent
+                    latest.wasNearlyUsedUp = latest.wasNearlyUsedUp || other.wasNearlyUsedUp
+                }
+            }
+            windows[key] = latest
+        }
     }
 
     private struct StoredCycle: Codable, Equatable {

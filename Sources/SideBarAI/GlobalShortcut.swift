@@ -26,6 +26,7 @@ final class GlobalShortcut {
         if let keys = shortcut.keys {
             hotKey = HotKey(keyCode: keys.code, modifiers: keys.modifiers, action: action)
         }
+        settings.isShortcutTaken = shortcut != .off && hotKey == nil
     }
 }
 

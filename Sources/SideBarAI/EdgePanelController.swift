@@ -502,7 +502,7 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
         guard !lifecycleState.isShutdown, !lifecycleState.isDragging else { return }
         cancelCollapse()
         dismissPeek()
-        if let recordID { model.focusedRecordID = recordID }
+        model.focusedRecordID = recordID
         if target != .dashboard {
             pointerWasInside = false
             openedAt = Date()
@@ -940,7 +940,7 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
         guard panel.isVisible, !lifecycleState.isDragging else { return }
         if target == .tucked {
             // A closing dashboard still covers more than the strip it is about to become.
-            let strip = frame(for: model.mode == .rail ? .rail : .tucked)
+            let strip = model.mode == .tucked ? panel.frame : frame(for: model.mode == .rail ? .rail : .tucked)
             if strip?.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation) == true { transition(to: .rail) }
             return
         }

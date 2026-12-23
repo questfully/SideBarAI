@@ -29,7 +29,7 @@ struct UsageBoundsTests {
     @Test
     func tightestWindowPrefersHighestThenLongerPeriodThenProviderOrder() {
         func tightest(_ windows: [UsageWindow]) -> String? {
-            UsageSnapshot(windows: windows, updatedAt: now, sourceLabel: "fixture").tightestWindow?.id
+            UsageSnapshot(windows: windows, updatedAt: now, sourceLabel: "fixture").tightestWindow(at: now)?.id
         }
         let short = window(id: "short", used: 60, period: 18_000)
         let long = window(id: "long", used: 60, period: 604_800)
@@ -37,6 +37,15 @@ struct UsageBoundsTests {
         #expect(tightest([short, long, longToo]) == "long")
         #expect(tightest([long, window(id: "high", used: 61)]) == "high")
         #expect(tightest([window(used: 50_000, limit: nil)]) == nil)
+    }
+
+    @Test
+    func expiredLimitOnlyLeadsWhenAllWindowsHaveReset() {
+        let full = window(id: "full", used: 100, reset: now)
+        let active = window(id: "active", used: 90, reset: now.addingTimeInterval(60))
+        let snapshot = UsageSnapshot(windows: [full, active], updatedAt: now.addingTimeInterval(-60), sourceLabel: "fixture")
+        #expect(snapshot.tightestWindow(at: now) == active)
+        #expect(snapshot.tightestWindow(at: now.addingTimeInterval(60)) == full)
     }
 
     @Test

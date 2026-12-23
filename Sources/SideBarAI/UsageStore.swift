@@ -64,8 +64,9 @@ final class UsageStore {
     @ObservationIgnored
     private var alertDeliveryTask: Task<Void, Never>?
 
+    /// A check finished while alerts were still being delivered.
     @ObservationIgnored
-    private var alertDeliveryGeneration = 0
+    private var hasUncheckedReadings = false
 
     init(
         adapters: [any UsageProviderAdapter],
@@ -85,6 +86,7 @@ final class UsageStore {
         claudeKeychainEnabled = claude.first?.keychainAccessEnabled ?? false
         claudeKeychainAuthorized = !claude.isEmpty && claude.allSatisfy(\.keychainAccessAuthorizedForRun)
 
+        if !settings.countsLocalUsage { setCountsLocalUsage(false) }
         refresh()
         if !settings.hasDecidedAlerts {
             alertPermissionTask = Task { [weak self] in
@@ -119,9 +121,16 @@ final class UsageStore {
     }
 
     var problems: [ProviderRecord] {
-        shownRecords.filter { record in
-            record.state.problem.map { $0.kind != .notInstalled } ?? false
+        let single = accounts.filter(needsAttention)
+        // The merged Codex card has a problem of its own when none of its accounts reports a usable limit.
+        return single + shownRecords.filter { record in
+            needsAttention(record) && !single.contains { $0.provider == record.provider }
         }
+    }
+
+    private func needsAttention(_ record: ProviderRecord) -> Bool {
+        guard let problem = record.state.problem else { return false }
+        return problem.kind != .notInstalled && settings.isShown(record)
     }
 
     func localUsage(for record: ProviderRecord) -> LocalUsageReport? {
@@ -281,13 +290,15 @@ final class UsageStore {
     }
 
     /// nil when only the user starts checks.
-    static func nextCheck(lastChecked: Date, interval: TimeInterval?, records: [ProviderRecord]) -> Date? {
+    static func nextCheck(
+        lastCheckStarted: Date, lastChecked: Date, interval: TimeInterval?, records: [ProviderRecord]
+    ) -> Date? {
         guard let interval else { return nil }
-        // Counted from the last check, so a reset that passed while the Mac slept makes one overdue.
+        // An early response can predate a reset that passed while other providers were still checking.
         let nextReset = records
             .flatMap { $0.state.snapshot?.windows ?? [] }
             .compactMap(\.resetDate)
-            .filter { $0 > lastChecked }
+            .filter { $0 > lastCheckStarted }
             .min()
         let regular = lastChecked.addingTimeInterval(interval)
         let due = nextReset.map { min(regular, $0.addingTimeInterval(5)) } ?? regular
@@ -297,9 +308,10 @@ final class UsageStore {
     /// Replaces the pending check; an overdue one starts right away. A running refresh calls this when it is done.
     func scheduleNextCheck(now: Date = Date()) {
         nextCheckTask?.cancel()
-        guard !isPaused, !isShutDown, !isRefreshing, let lastChecked,
+        guard !isPaused, !isShutDown, !isRefreshing, let lastCheckStarted, let lastChecked,
               let due = Self.nextCheck(
-                  lastChecked: lastChecked, interval: settings.refreshSchedule.interval, records: records
+                  lastCheckStarted: lastCheckStarted, lastChecked: lastChecked,
+                  interval: settings.refreshSchedule.interval, records: records
               ) else { return }
         let wait = max(0, due.timeIntervalSince(now))
         nextCheckTask = Task { [weak self] in
@@ -330,6 +342,7 @@ final class UsageStore {
         localUsageTask = Task { [weak self] in
             // Erasing stops a running scan, so one that was just asked for has to go first.
             await erasure?.value
+            guard !Task.isCancelled else { return }
             let report = await localUsageIndex.report()
             guard !Task.isCancelled, let self else { return }
             self.localUsage = report
@@ -368,27 +381,35 @@ final class UsageStore {
         alertPermissionGeneration &+= 1
         alertPermissionTask?.cancel()
         isRequestingAlertPermission = false
-        alertDeliveryGeneration &+= 1
         alertDeliveryTask?.cancel()
+        alertDeliveryTask = nil
         alertEvaluator.cancelPendingDeliveries()
     }
 
     private func deliverAlerts() {
         guard settings.alertsEnabled else { return }
-        let alerts = alertEvaluator.alerts(for: records, rules: settings.alertRules)
+        guard alertDeliveryTask == nil else {
+            hasUncheckedReadings = true
+            return
+        }
+        hasUncheckedReadings = false
+        let shown = records.filter { settings.isShown($0) }
+        let alerts = alertEvaluator.alerts(for: shown, rules: settings.alertRules)
         guard !alerts.isEmpty else { return }
-        let generation = alertDeliveryGeneration
         alertDeliveryTask = Task { [weak self] in
             for alert in alerts {
-                guard let self, self.alertDeliveryGeneration == generation else { return }
+                guard let self, !Task.isCancelled else { return }
                 let delivered = await self.alertDelivery.deliver(alert)
-                guard self.alertDeliveryGeneration == generation else { return }
+                guard !Task.isCancelled else { return }
                 if delivered {
                     self.alertEvaluator.recordDeliverySuccess(alert)
                 } else {
                     self.alertEvaluator.recordDeliveryFailure(alert)
                 }
             }
+            guard let self else { return }
+            self.alertDeliveryTask = nil
+            if self.hasUncheckedReadings { self.deliverAlerts() }
         }
     }
 

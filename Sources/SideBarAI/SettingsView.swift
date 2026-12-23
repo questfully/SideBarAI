@@ -42,7 +42,11 @@ struct SettingsView: View {
                 }
             }
         } footer: {
-            Text("Opens and closes the dashboard from any app.")
+            if settings.isShortcutTaken {
+                Text("Another app already uses this shortcut. Choose another one.")
+            } else {
+                Text("Opens and closes the dashboard from any app.")
+            }
         }
         Section {
             Toggle("Count usage on this Mac", isOn: Binding(get: { settings.countsLocalUsage }, set: store.setCountsLocalUsage))
@@ -117,7 +121,7 @@ struct SettingsView: View {
             ForEach(records) { record in
                 accountRow(record, among: records)
             }
-            if provider == .claude && records.contains(where: { $0.loginSource != "OMP" }) {
+            if provider == .claude, store.claudeKeychainEnabled || records.contains(where: { $0.loginSource != "OMP" }) {
                 keychain
             }
             if canCombine {
@@ -247,7 +251,7 @@ private extension ProviderRecord {
 
     var usageStatus: String {
         guard let snapshot = state.snapshot else { return "Checking…" }
-        guard let window = snapshot.tightestWindow, let percent = window.percentUsed else {
+        guard let window = snapshot.tightestWindow(), let percent = window.percentUsed else {
             return "No limit reported by \(snapshot.sourceLabel)"
         }
         if let reset = window.resetDate, reset <= Date() { return "\(window.label) reset" }

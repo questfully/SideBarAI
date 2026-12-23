@@ -174,12 +174,13 @@ struct UsageSnapshot: Equatable, Sendable {
         self.savedResets = savedResets.flatMap { $0.count > 0 ? $0 : nil }
     }
 
-    /// The window closest to its limit. Rail, peek, cards, menu and menu bar icon all lead with it.
-    var tightestWindow: UsageWindow? {
-        var tightest: (window: UsageWindow, rank: (Double, Double))?
+    /// Prefer windows still running, falling back to all of them once every window has reset.
+    func tightestWindow(at now: Date = Date()) -> UsageWindow? {
+        var tightest: (window: UsageWindow, rank: (Int, Double, Double))?
         for window in windows {
             guard let percent = window.percentUsed else { continue }
-            let rank = (percent, window.periodSeconds ?? 0)
+            let active = window.resetDate.map { $0 > now } ?? true
+            let rank = (active ? 1 : 0, percent, window.periodSeconds ?? 0)
             if let current = tightest, current.rank >= rank { continue }
             tightest = (window, rank)
         }

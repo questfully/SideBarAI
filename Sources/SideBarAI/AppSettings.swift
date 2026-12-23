@@ -193,6 +193,8 @@ final class AppSettings {
     var shortcut: SidebarShortcut {
         didSet { save(shortcut, replacing: oldValue, as: .shortcut) }
     }
+    /// macOS refused the shortcut because another app owns it. Not saved.
+    var isShortcutTaken = false
     var menuBarShowsPercent: Bool {
         didSet { save(menuBarShowsPercent, replacing: oldValue, as: .menuBarShowsPercent) }
     }

@@ -23,6 +23,7 @@ struct AppSettingsTests {
         settings.liquidGlass = true
         settings.startupMode = .expanded
         settings.shortcut = .optionCommandU
+        settings.isShortcutTaken = true
         settings.menuBarShowsPercent = true
         settings.consolidateCodex = true
         settings.countsLocalUsage = false
@@ -41,6 +42,7 @@ struct AppSettingsTests {
         #expect(reloaded.liquidGlass)
         #expect(reloaded.startupMode == .expanded)
         #expect(reloaded.shortcut == .optionCommandU)
+        #expect(!reloaded.isShortcutTaken)
         #expect(reloaded.menuBarShowsPercent)
         #expect(reloaded.consolidateCodex)
         #expect(!reloaded.countsLocalUsage)

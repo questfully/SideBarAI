@@ -29,7 +29,7 @@ struct QuotaReading: View {
             QuotaHeader(record: record, history: history)
             if let snapshot = record.state.snapshot {
                 ForEach(snapshot.windows) { window in
-                    QuotaWindowRow(window: window, color: record.provider.accentColor,
+                    QuotaWindowRow(window: window, readAt: snapshot.updatedAt, color: record.provider.accentColor,
                                    samples: history.samples(recordID: record.id, window: window),
                                    isInteractive: isInteractive, expandedWindow: $expandedWindow)
                 }
@@ -84,9 +84,9 @@ private struct QuotaHeader: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if let window = record.state.snapshot?.tightestWindow {
+            if let snapshot = record.state.snapshot {
                 TimelineView(.everyMinute) { context in
-                    if let label = window.percentLabel(at: context.date) {
+                    if let window = snapshot.tightestWindow(at: context.date), let label = window.percentLabel(at: context.date) {
                         HStack(spacing: 8) {
                             let samples = history.samples(recordID: record.id, window: window)
                             if !samples.isEmpty, let reset = window.resetDate, let period = window.periodSeconds {
@@ -114,6 +114,7 @@ private struct QuotaHeader: View {
 
 private struct QuotaWindowRow: View {
     let window: UsageWindow
+    let readAt: Date
     let color: Color
     let samples: [WindowHistory.Sample]
     let isInteractive: Bool
@@ -125,7 +126,7 @@ private struct QuotaWindowRow: View {
     var body: some View {
         TimelineView(.everyMinute) { context in
             let now = context.date
-            let pace = UsagePace(window, now: now)
+            let pace = window.hasReset(at: now) ? nil : UsagePace(window, readAt: readAt)
             if isInteractive, let pace, let reset = window.resetDate, let period = window.periodSeconds,
                let percent = window.percentUsed {
                 VStack(spacing: 12) {
@@ -137,7 +138,7 @@ private struct QuotaWindowRow: View {
                     .onHover { hovering = $0 }
                     .accessibilityHint(expanded ? "Hide usage chart" : "Show usage chart")
                     if expanded {
-                        WindowChart(samples: samples, reset: reset, period: period, now: now,
+                        WindowChart(samples: samples, reset: reset, period: period, readAt: readAt, now: now,
                                     percent: percent, pace: pace, color: color)
                             .modifier(DisclosureFade())
                     }
@@ -168,13 +169,13 @@ private struct QuotaWindowRow: View {
                     Text(countdown).help(UsageDuration.moment(reset, now: now, exact: true))
                 }
                 Spacer(minLength: 0)
-                if let forecast = window.forecastLabel(now: now) {
+                if let forecast = window.forecastLabel(readAt: readAt, now: now) {
                     HStack(alignment: .firstTextBaseline, spacing: 3) {
                         if warning { Image(systemName: "exclamationmark.triangle.fill").accessibilityHidden(true) }
                         Text(forecast).multilineTextAlignment(.trailing)
                     }
                     .foregroundStyle(warning ? SideBarTheme.level(percent, normal: SideBarTheme.warning) : Color.secondary)
-                    .help(window.forecastDetail(now: now) ?? forecast)
+                    .help(window.forecastDetail(readAt: readAt, now: now) ?? forecast)
                 }
             }
             .font(SideBarTheme.caption).foregroundStyle(.secondary)
@@ -211,7 +212,7 @@ private struct QuotaMeter: View {
             }
             .overlay(alignment: .leading) {
                 if let elapsed {
-                    let hint = "\(Int((elapsed * 100).rounded()))% of this window has passed"
+                    let hint = "Even pace: \(Int((elapsed * 100).rounded()))%"
                     Color.clear.frame(width: 14).contentShape(Rectangle())
                         .help(hint).accessibilityElement().accessibilityLabel(hint)
                         .offset(x: position - 7)

@@ -6,15 +6,15 @@ struct UsagePace: Equatable, Sendable {
     let elapsed: Double
     /// Percent used at reset; nil while it is too early to tell.
     let projected: Double?
-    /// Set when `projected` passes 100: the moment the quota would be used up.
+    /// The moment the quota would be used up, if more than 1% of the period early.
     let runsOutAt: Date?
 
     /// nil without a period, a reset still ahead and a percentage.
-    init?(_ window: UsageWindow, now: Date = Date()) {
+    init?(_ window: UsageWindow, readAt: Date) {
         guard let percent = window.percentUsed,
               let period = window.periodSeconds,
               let resetDate = window.resetDate else { return nil }
-        let remaining = resetDate.timeIntervalSince(now)
+        let remaining = resetDate.timeIntervalSince(readAt)
         guard remaining > 0 else { return nil }
 
         elapsed = min(max(1 - remaining / period, 0), 1)
@@ -23,45 +23,45 @@ struct UsagePace: Equatable, Sendable {
             runsOutAt = nil
             return
         }
-        let atReset = percent / elapsed
-        projected = atReset
-        runsOutAt = atReset > 100 && percent < 100
-            ? resetDate.addingTimeInterval((elapsed * 100 / percent - 1) * period)
+        projected = percent / elapsed
+        let fractionAtLimit = elapsed * 100 / percent
+        runsOutAt = fractionAtLimit < 0.99 && percent < 100
+            ? resetDate.addingTimeInterval((fractionAtLimit - 1) * period)
             : nil
     }
 }
 
 extension UsageWindow {
     /// "Limit reached", "Runs out in 2h 10m" (within a day), "Runs out Sat 2 PM", "About 64% by reset"; nil when it is too early to tell.
-    func forecastLabel(now: Date = Date()) -> String? {
-        if isUsedUp(now: now) { return "Limit reached" }
-        guard let pace = UsagePace(self, now: now), let projected = pace.projected else { return nil }
-        guard let runsOutAt = pace.runsOutAt else { return "About \(Int(projected.rounded()))% by reset" }
+    func forecastLabel(readAt: Date, now: Date = Date()) -> String? {
+        if let resetDate, resetDate <= now { return nil }
+        if percentUsed == 100 { return "Limit reached" }
+        guard let pace = UsagePace(self, readAt: readAt), let projected = pace.projected else { return nil }
+        guard let runsOutAt = pace.runsOutAt else { return "About \(Int(min(projected, 100).rounded()))% by reset" }
         let seconds = runsOutAt.timeIntervalSince(now)
+        if seconds <= 0 { return "Probably used up" }
         return seconds < 24 * 60 * 60
             ? "Runs out in \(UsageDuration.label(seconds: seconds))"
             : "Runs out \(UsageDuration.moment(runsOutAt, now: now, exact: false))"
     }
 
     /// The sentence behind the label, for tooltips: "At the average pace since this window began, it runs out 14h before it resets."
-    func forecastDetail(now: Date = Date()) -> String? {
-        if isUsedUp(now: now) {
+    func forecastDetail(readAt: Date, now: Date = Date()) -> String? {
+        if let resetDate, resetDate <= now { return nil }
+        if percentUsed == 100 {
             guard let resetDate else { return "This limit is used up." }
             return "This limit is used up. It resets in \(UsageDuration.label(seconds: resetDate.timeIntervalSince(now)))."
         }
-        guard let pace = UsagePace(self, now: now), let projected = pace.projected else { return nil }
+        guard let pace = UsagePace(self, readAt: readAt), let projected = pace.projected else { return nil }
         let opening = "At the average pace since this window began,"
         guard let runsOutAt = pace.runsOutAt, let resetDate else {
-            return "\(opening) about \(Int(projected.rounded()))% will be used when it resets."
+            return "\(opening) about \(Int(min(projected, 100).rounded()))% will be used when it resets."
+        }
+        if runsOutAt <= now {
+            return "\(opening) this limit is probably used up. It resets in \(UsageDuration.label(seconds: resetDate.timeIntervalSince(now)))."
         }
         let early = UsageDuration.label(seconds: resetDate.timeIntervalSince(runsOutAt))
         return "\(opening) it runs out \(early) before it resets."
-    }
-
-    /// A reading from before a reset that has already passed says nothing about now.
-    private func isUsedUp(now: Date) -> Bool {
-        guard let percentUsed, percentUsed >= 100 else { return false }
-        return resetDate.map { $0 > now } ?? true
     }
 }
 

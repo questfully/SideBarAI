@@ -4,6 +4,36 @@ import Testing
 @testable import SideBarAI
 
 struct PresentationTests {
+    @MainActor @Test
+    func menuPercentageIncludesAccountsBeyondTheThreeMeters() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let reset = now.addingTimeInterval(60)
+        let readings = [10, 20, 30, 98].map { used in
+            let window = UsageWindow(id: "week", label: "Weekly", used: Double(used), limit: 100, unit: .percent,
+                                     resetDate: used == 98 ? reset : nil)
+            let snapshot = UsageSnapshot(windows: [window], updatedAt: now, sourceLabel: "OMP")
+            return ProviderRecord(recordID: String(used), provider: .claude, state: .usage(snapshot))
+        }
+        let status = MenuBarController.status(for: readings, now: now)
+        #expect(status.meters == [10, 20, 30])
+        #expect(status.highest == "98%")
+        #expect(status.nextReset == reset)
+        let afterReset = MenuBarController.status(for: readings, now: reset)
+        #expect(afterReset.highest == "30%")
+        #expect(afterReset.nextReset == nil)
+    }
+
+    @MainActor @Test
+    func staleMenuReadingIncludesItsOriginalTime() {
+        let readAt = Date(timeIntervalSince1970: 1_800_000_000)
+        let window = UsageWindow(id: "week", label: "Weekly", used: 62, limit: 100, unit: .percent, resetDate: nil)
+        let snapshot = UsageSnapshot(windows: [window], updatedAt: readAt, sourceLabel: "OMP")
+        let record = ProviderRecord(recordID: "one", provider: .claude, state: .usage(snapshot),
+                                    staleReason: UsageProblem(kind: .temporary, message: "Offline"))
+        let detail = MenuBarController.usage(of: record, now: readAt.addingTimeInterval(3_600))
+        #expect(detail.contains("62% used, read \(readAt.formatted(date: .omitted, time: .shortened))"))
+    }
+
     @Test
     func compactTokensRoundUpIntoTheNextSuffix() {
         #expect(UsageNumberFormatter.compactTokenString(999) == "999")

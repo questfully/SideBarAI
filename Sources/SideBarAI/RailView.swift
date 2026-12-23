@@ -21,7 +21,9 @@ struct SidebarRootView: View {
                         .modifier(PanelSurface(shape: corners))
                         .offset(opened ? .zero : model.edge.hiddenOffset(in: geometry.size))
                 case .tucked:
-                    let worst = store.readings.compactMap { $0.state.snapshot?.tightestWindow?.percentUsed }.max()
+                    let now = Date()
+                    let worst = store.readings.compactMap { $0.state.snapshot?.tightestWindow(at: now) }
+                        .filter { !$0.hasReset(at: now) }.compactMap(\.percentUsed).max()
                     Button { model.open(nil) } label: {
                         Capsule().fill(SideBarTheme.level(worst, normal: .primary.opacity(0.35)))
                             .padding(model.edge.isHorizontal ? .horizontal : .vertical, 12)
@@ -128,13 +130,17 @@ private struct RailTile: View {
     let model: SidebarModel
 
     var body: some View {
-        let window = record.state.snapshot?.tightestWindow
+        let snapshot = record.state.snapshot
         TimelineView(.everyMinute) { context in
             let now = context.date
+            let window = snapshot?.tightestWindow(at: now)
             let percent = window?.hasReset(at: now) == true ? nil : window?.percentUsed
             let label = window?.percentLabel(at: now)
             let danger = (percent ?? 0) >= 90
-            let early = window.flatMap { UsagePace($0, now: now)?.runsOutAt } != nil
+            let early = percent != nil && snapshot.flatMap { reading in
+                window.flatMap { UsagePace($0, readAt: reading.updatedAt)?.runsOutAt }
+            } != nil
+            let forecast = snapshot.flatMap { window?.forecastLabel(readAt: $0.updatedAt, now: now) }
             HoverButton(action: { model.open(record.id) }) {
                 VStack(spacing: metrics.labelGap) {
                     ZStack(alignment: .bottom) {
@@ -163,7 +169,7 @@ private struct RailTile: View {
             .onHover { model.peek(record.id, $0) }
             .help("Open \(record.provider.displayName) in the dashboard")
             .accessibilityLabel([record.provider.displayName, record.displayAccountLabel, window?.label,
-                                 window?.valueLabel(at: now), window?.forecastLabel(now: now), record.staleReason?.message]
+                                 window?.valueLabel(at: now), forecast, record.staleReason?.message]
                 .compactMap { $0 }.joined(separator: ", "))
         }
     }

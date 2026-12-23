@@ -132,6 +132,39 @@ struct StoreRegressionTests {
     }
 
     @Test
+    func hiddenAccountsDoNotSendAlerts() async throws {
+        let (settings, suite) = try makeSettings(alertsEnabled: true, seed: ["SideBarAI.hiddenAccounts": ["chatgpt:one"]])
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let delivery = SequencedAlertDelivery(results: [])
+        let store = UsageStore(adapters: [
+            codex("one", label: "Hidden", state: .usage(snapshot(used: 95))),
+            codex("two", label: "Shown", state: .usage(snapshot(used: 76)))
+        ], settings: settings, alertDelivery: delivery)
+        defer { store.shutdown() }
+        await waitUntil { !delivery.alerts.isEmpty }
+        #expect(delivery.alerts.map(\.threshold) == [75])
+    }
+
+    @Test
+    func readingsThatArriveDuringABatchAreCheckedAfterIt() async throws {
+        let (settings, suite) = try makeSettings(alertsEnabled: true)
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let delivery = BlockingAlertDelivery()
+        let adapter = ChangingAdapter(provider: .claude, state: .usage(snapshot(used: 76)))
+        let store = UsageStore(adapters: [adapter], settings: settings, alertDelivery: delivery)
+        defer { store.shutdown() }
+        await waitUntil { delivery.alerts.count == 1 }
+        await adapter.answer(.usage(snapshot(used: 95)))
+        store.refresh()
+        await waitForRefresh(store)
+        #expect(settings.defaults.data(forKey: alertStateKey) == nil)
+        #expect(delivery.alerts.map(\.threshold) == [75])
+        delivery.resolvePending(true)
+        await waitUntil { delivery.alerts.count == 2 }
+        #expect(delivery.alerts.map(\.threshold) == [75, 90])
+    }
+
+    @Test
     func disablingCancelsPendingDeliveryAndAllowsRetryAfterReenable() async throws {
         let (settings, suite) = try makeSettings(alertsEnabled: true)
         defer { settings.defaults.removePersistentDomain(forName: suite) }

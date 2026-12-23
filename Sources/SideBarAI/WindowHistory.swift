@@ -52,19 +52,25 @@ struct WindowHistory {
         series = series.compactMapValues { stored in
             var stored = stored
             stored.samples.removeAll { $0.date > now }
-            guard let last = stored.samples.last, last.date >= cutoff else { return nil }
+            guard let last = stored.samples.last, stored.resetDate > now || last.date >= cutoff else { return nil }
             return stored
         }
 
         for record in records where record.staleReason == nil {
-            for window in record.state.snapshot?.windows ?? [] {
+            guard let snapshot = record.state.snapshot else { continue }
+            let readAt = min(snapshot.updatedAt, now)
+            for window in snapshot.windows {
                 guard let percent = window.percentUsed,
                       let resetDate = window.resetDate,
                       let period = window.periodSeconds else { continue }
                 let key = Self.key(record.recordID, window)
                 var samples: [Sample] = []
-                if let stored = series[key], stored.continues(percent: percent, resetDate: resetDate, period: period) {
-                    samples = stored.samples
+                if let stored = series[key] {
+                    // OMP can return a reading older than the last one, or the same one again.
+                    if let last = stored.samples.last, last.date > readAt { continue }
+                    if stored.continues(percent: percent, resetDate: resetDate, period: period) {
+                        samples = stored.samples.filter { $0.date < readAt }
+                    }
                 }
                 // The newest sample is provisional until it is far enough past the one before it,
                 // so frequent checks cannot grow the stored series.
@@ -73,7 +79,7 @@ struct WindowHistory {
                     < period / Self.samplesPerPeriod {
                     samples.removeLast()
                 }
-                samples.append(Sample(date: now, percent: percent))
+                samples.append(Sample(date: readAt, percent: percent))
                 series[key] = Series(resetDate: resetDate, samples: samples)
             }
         }

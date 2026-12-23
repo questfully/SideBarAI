@@ -30,7 +30,7 @@ struct UsageStoreTests {
         #expect(store.lastChecked != nil)
         #expect(store.accounts.map(\.provider) == [.claude, .chatgpt, .antigravity])
         #expect(store.readings.map(\.provider) == [.chatgpt])
-        #expect(store.readings.first?.state.snapshot?.tightestWindow?.percentUsed == 41)
+        #expect(store.readings.first?.state.snapshot?.tightestWindow()?.percentUsed == 41)
         #expect(store.problems.map(\.provider) == [.claude])
         #expect(store.problems.first?.state.problem == signedOut)
     }
@@ -156,11 +156,50 @@ struct UsageStoreTests {
         settings.consolidateCodex = true
         #expect(store.accounts.count == 3)
         #expect(store.shownRecords.map(\.id) == ["chatgpt:consolidated"])
-        #expect(store.shownRecords.first?.state.snapshot?.tightestWindow?.percentUsed == 30)
+        #expect(store.shownRecords.first?.state.snapshot?.tightestWindow()?.percentUsed == 30)
 
         let first = try #require(store.accounts.first { $0.id == "chatgpt:one" })
         settings.setShown(false, for: first, among: store.accounts)
-        #expect(store.shownRecords.first?.state.snapshot?.tightestWindow?.percentUsed == 45)
+        #expect(store.shownRecords.first?.state.snapshot?.tightestWindow()?.percentUsed == 45)
+    }
+
+    @Test
+    func mergedCodexWithoutAnyLimitIsListedAsOneProblem() async throws {
+        let (settings, suite) = try makeSettings()
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        settings.consolidateCodex = true
+        let spent = UsageWindow(id: "extra", label: "Extra usage", used: 12, limit: nil, unit: .currency, resetDate: nil)
+        let store = UsageStore(adapters: ["work", "home"].map {
+            StubAdapter(provider: .chatgpt, recordID: $0, state: .usage(
+                UsageSnapshot(windows: [spent], updatedAt: Date(), sourceLabel: "OMP")
+            ))
+        }, settings: settings)
+        defer { store.shutdown() }
+        await waitForRefresh(store)
+        #expect(store.readings.isEmpty)
+        let problem = try #require(store.problems.first)
+        #expect(store.problems.map(\.id) == ["chatgpt:consolidated"])
+        settings.setShown(false, for: problem, among: store.accounts)
+        #expect(store.problems.isEmpty)
+    }
+
+    @Test
+    func mergedCodexStillListsAndHidesAnIndividualLoginProblem() async throws {
+        let (settings, suite) = try makeSettings()
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        settings.consolidateCodex = true
+        let store = UsageStore(adapters: [
+            StubAdapter(provider: .chatgpt, recordID: "work", state: .usage(reading(used: 25))),
+            StubAdapter(provider: .chatgpt, recordID: "home", state: .unavailable(signedOut))
+        ], settings: settings)
+        defer { store.shutdown() }
+        await waitForRefresh(store)
+        #expect(store.readings.map(\.id) == ["chatgpt:consolidated"])
+        let problem = try #require(store.problems.first)
+        #expect(problem.id == "home")
+        settings.setShown(false, for: problem, among: store.accounts)
+        #expect(store.problems.isEmpty)
+        #expect(store.readings.map(\.id) == ["work"])
     }
 
     @Test
@@ -171,14 +210,16 @@ struct UsageStoreTests {
                 recordID: "claude", provider: .claude,
                 state: .usage(reading(used: 20, resetDates: resets.map { checked.addingTimeInterval($0) }))
             )
-            return UsageStore.nextCheck(lastChecked: checked, interval: interval, records: [record])?
-                .timeIntervalSince(checked)
+            return UsageStore.nextCheck(
+                lastCheckStarted: checked.addingTimeInterval(-5), lastChecked: checked, interval: interval, records: [record]
+            )?.timeIntervalSince(checked)
         }
 
         #expect(seconds(interval: 300, resets: []) == 300)
         #expect(seconds(interval: 300, resets: [900, 200]) == 205)
         #expect(seconds(interval: 300, resets: [900]) == 300)
         #expect(seconds(interval: 300, resets: [-10]) == 300)
+        #expect(seconds(interval: 300, resets: [-2, 200]) == 60)
         #expect(seconds(interval: 300, resets: [10]) == 60)
         #expect(seconds(interval: nil, resets: [200]) == nil)
     }
@@ -281,6 +322,22 @@ struct UsageStoreTests {
         release.signal()
         await waitUntil { store.localUsage != nil }
         #expect(store.localUsage?.days.count == LocalUsageReport.lookbackDays)
+    }
+
+    @Test
+    func launchFinishesErasingCacheWhenCountingIsOff() async throws {
+        let (settings, suite) = try makeSettings(seed: ["SideBarAI.countsLocalUsage": false])
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let cache = home.appendingPathComponent("usage.plist")
+        try write("interrupted", to: cache)
+        let index = LocalUsageIndex(roots: [], cacheURL: cache)
+        let store = UsageStore(adapters: [], localUsageIndex: index, settings: settings)
+        defer { store.shutdown() }
+        await store.saveLocalUsage()
+        #expect(!FileManager.default.fileExists(atPath: cache.path))
+        #expect(store.localUsage == nil)
     }
 
     @Test

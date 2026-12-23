@@ -5,18 +5,18 @@ struct WindowChart: View {
     let samples: [WindowHistory.Sample]
     let reset: Date
     let period: TimeInterval
+    let readAt: Date
     let now: Date
     let percent: Double
     let pace: UsagePace
     let color: Color
 
     private var start: Date { reset.addingTimeInterval(-period) }
-    private var current: Date { max(start, now) }
 
     var body: some View {
         let points = [WindowHistory.Sample(date: start, percent: 0)]
-            + samples.filter { $0.date > start && $0.date < current }
-            + [WindowHistory.Sample(date: current, percent: percent)]
+            + samples.filter { $0.date > start && $0.date < readAt }
+            + [WindowHistory.Sample(date: readAt, percent: percent)]
         Chart {
             ForEach(points.indices, id: \.self) { index in
                 let sample = points[index]
@@ -28,23 +28,18 @@ struct WindowChart: View {
             }
             dashed(from: start, value: 0, to: reset, endValue: 100, name: "Even pace", tint: .secondary)
             if let projected = pace.projected, percent < 100 {
-                dashed(from: current, value: percent, to: pace.runsOutAt ?? reset,
+                dashed(from: readAt, value: percent, to: pace.runsOutAt ?? reset,
                        endValue: min(100, projected), name: "Forecast", tint: color)
             }
+            // Not labelled: the row above says when, and Liquid Glass does not draw text attached to a mark.
             if let end = pace.runsOutAt {
                 PointMark(x: .value("Time", end), y: .value("Used", 100))
                     .symbolSize(24)
                     .foregroundStyle(SideBarTheme.warning)
-                    .annotation(position: .top, spacing: 2, overflowResolution: .init(x: .fit(to: .plot), y: .disabled)) {
-                        Text("Runs out \(UsageDuration.moment(end, now: now, exact: false))")
-                            .font(SideBarTheme.caption)
-                            .fixedSize()
-                    }
             }
         }
         .chartXScale(domain: start...reset)
-        // Room above 100% for the run-out label, so it never covers a line.
-        .chartYScale(domain: 0...(pace.runsOutAt == nil ? 100 : 122))
+        .chartYScale(domain: 0...100)
         .chartYAxis {
             AxisMarks(position: .leading, values: [50.0, 100.0]) { value in
                 AxisGridLine().foregroundStyle(Color.primary.opacity(0.12))
@@ -65,7 +60,7 @@ struct WindowChart: View {
         .frame(height: 96)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Usage since \(UsageDuration.moment(start, now: now, exact: true))")
-        .accessibilityValue("\(Int(min(percent.rounded(), percent < 100 ? 99 : 100)))% used, \(Int((pace.elapsed * 100).rounded()))% of the window passed")
+        .accessibilityValue("At \(UsageDuration.moment(readAt, now: now, exact: true)), \(Int(min(percent.rounded(), percent < 100 ? 99 : 100)))% used, even pace \(Int((pace.elapsed * 100).rounded()))%")
     }
 
     private var axisFormat: Date.FormatStyle {

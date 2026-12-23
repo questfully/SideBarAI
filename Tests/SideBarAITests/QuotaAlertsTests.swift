@@ -88,6 +88,30 @@ struct QuotaAlertsTests {
     }
 
     @Test
+    func delayedEvaluationUsesPaceAtTheReading() throws {
+        try withDefaults { defaults in
+            var evaluator = QuotaAlertEvaluator(defaults: defaults)
+            let alerts = evaluator.alerts(
+                for: [record(used: 80)], rules: AlertRules(thresholds: []), now: now.addingTimeInterval(72_000)
+            )
+            #expect(alerts.map(\.body) == ["At this pace it runs out \(moment(82_800)), 2d 5h before it resets."])
+        }
+    }
+
+    @Test
+    func savedResetRearmsForecastWithoutMovingTheResetDate() throws {
+        try withDefaults { defaults in
+            var evaluator = QuotaAlertEvaluator(defaults: defaults)
+            let rules = AlertRules(thresholds: [], onReset: false)
+            let high = record(used: 95)
+            let first = evaluator.deliver([high], rules: rules)
+            #expect(first.count == 1)
+            #expect(evaluator.deliver([record(used: 5)], rules: rules).isEmpty)
+            #expect(evaluator.deliver([high], rules: rules) == first)
+        }
+    }
+
+    @Test
     func forecastNeedsHalfTheQuotaAndAClearMargin() throws {
         try withDefaults { defaults in
             var evaluator = QuotaAlertEvaluator(defaults: defaults)
@@ -184,17 +208,40 @@ struct QuotaAlertsTests {
     }
 
     @Test
+    func storedMonthlyWarningsSurviveChangesInPeriodLength() throws {
+        try withDefaults { defaults in
+            let key = ["chatgpt", "chatgpt:one", "weekly", "percent", "2678400.0"].joined(separator: "\u{1F}")
+            let cycle: [String: Any] = [
+                "thresholds": [75, 90], "forecastSent": false, "wasNearlyUsedUp": true,
+                "resetDate": now.addingTimeInterval(untilReset).timeIntervalSinceReferenceDate,
+                "updatedAt": now.timeIntervalSinceReferenceDate
+            ]
+            let stored: [String: Any] = ["windows": [key: cycle], "savedResets": [String: Double]()]
+            defaults.set(try JSONSerialization.data(withJSONObject: stored), forKey: "SideBarAI.quotaAlertState")
+
+            var evaluator = QuotaAlertEvaluator(defaults: defaults)
+            let current = record(label: "Monthly", used: 91, period: 30 * 86_400)
+            #expect(evaluator.deliver([current], rules: thresholdsOnly).isEmpty)
+            let next = record(label: "Monthly", used: 5, resetIn: untilReset + 28 * 86_400, period: 28 * 86_400)
+            #expect(evaluator.deliver([next], rules: AlertRules()).map(\.title) == ["Codex monthly limit has reset"])
+        }
+    }
+
+    @Test
     func stateOfTheFirstVersionStillPreventsARepeat() throws {
         try withDefaults { defaults in
             let resetSeconds = Int64(now.timeIntervalSince1970 + untilReset)
-            let key = ["chatgpt", "chatgpt:one", "weekly", "percent", "604800.0", String(resetSeconds)]
-                .joined(separator: "\u{1F}")
-            let stored: [String: Any] = ["cycles": [
-                Data(key.utf8).base64EncodedString(): [
-                    "thresholds": [75, 90],
-                    "updatedAt": now.timeIntervalSinceReferenceDate
-                ] as [String: Any]
-            ]]
+            // One entry per reset date: last week's, this week's, and a newer one without a date.
+            let entries: [(reset: String, thresholds: [Int], age: TimeInterval)] = [
+                (String(resetSeconds - 604_800), [75], 3_000), (String(resetSeconds), [75, 90], 2_000), ("none", [75], 1_000)
+            ]
+            let cycles = entries.map { entry -> (String, [String: Any]) in
+                let key = ["chatgpt", "chatgpt:one", "weekly", "percent", "604800.0", entry.reset].joined(separator: "\u{1F}")
+                return (Data(key.utf8).base64EncodedString(), [
+                    "thresholds": entry.thresholds, "updatedAt": now.timeIntervalSinceReferenceDate - entry.age
+                ])
+            }
+            let stored = ["cycles": Dictionary(uniqueKeysWithValues: cycles)]
             defaults.set(try JSONSerialization.data(withJSONObject: stored), forKey: "SideBarAI.quotaAlertState")
 
             var evaluator = QuotaAlertEvaluator(defaults: defaults)
@@ -273,11 +320,12 @@ struct QuotaAlertsTests {
         label: String = "Weekly",
         used: Double,
         resetIn seconds: TimeInterval? = nil,
+        period: TimeInterval? = nil,
         savedResets: SavedResets? = nil
     ) -> ProviderRecord {
         let window = UsageWindow(
             id: "weekly", label: label, used: used, limit: 100, unit: .percent,
-            resetDate: now.addingTimeInterval(seconds ?? untilReset), periodSeconds: week
+            resetDate: now.addingTimeInterval(seconds ?? untilReset), periodSeconds: period ?? week
         )
         return ProviderRecord(
             recordID: recordID,

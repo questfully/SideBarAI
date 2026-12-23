@@ -20,6 +20,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var rows: [NSMenuItem] = []
     private var isMenuOpen = false
     private var drawnMeters: [Int]?
+    private var resetTask: Task<Void, Never>?
 
     init(
         store: UsageStore,
@@ -138,31 +139,51 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    static func status(for readings: [ProviderRecord], now: Date) -> (meters: [Int], highest: String?, nextReset: Date?) {
+        var meters: [Int] = []
+        var highest: UsageWindow?
+        var nextReset: Date?
+        for record in readings {
+            guard let snapshot = record.state.snapshot else { continue }
+            for window in snapshot.windows {
+                if let reset = window.resetDate, reset > now {
+                    nextReset = min(nextReset ?? reset, reset)
+                }
+            }
+            guard let window = snapshot.tightestWindow(at: now) else { continue }
+            let percent = window.hasReset(at: now) ? nil : window.percentUsed
+            if meters.count < 3 { meters.append(Int((percent ?? 0).rounded())) }
+            if let percent, percent > (highest?.percentUsed ?? -1) { highest = window }
+        }
+        return (meters, highest?.percentLabel(at: now), nextReset)
+    }
+
     private func updateStatusItem() {
+        resetTask?.cancel()
         guard let button = statusItem.button else { return }
         let now = Date()
         let readings = store.readings
-        let windows = readings.prefix(3).compactMap { $0.state.snapshot?.tightestWindow }
-
-        let meters = windows.map { $0.hasReset(at: now) ? 0 : Int(($0.percentUsed ?? 0).rounded()) }
+        let (meters, highest, nextReset) = Self.status(for: readings, now: now)
+        if let nextReset {
+            resetTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(max(0, nextReset.timeIntervalSinceNow)))
+                guard !Task.isCancelled, let self else { return }
+                self.updateStatusItem()
+                if self.isMenuOpen { self.updateMenu() }
+            }
+        }
         if meters != drawnMeters {
             drawnMeters = meters
             button.image = Self.statusGlyph(meters: meters)
         }
 
-        let highest = windows
-            .filter { !$0.hasReset(at: now) }
-            .max { ($0.percentUsed ?? 0) < ($1.percentUsed ?? 0) }
-        let title = store.settings.menuBarShowsPercent ? highest?.percentLabel(at: now) ?? "" : ""
+        let title = store.settings.menuBarShowsPercent ? highest ?? "" : ""
         if button.title != title { button.title = title }
         button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
 
         let summary = readings.map { record in
             let name = [record.provider.displayName, accountLabel(for: record)].compactMap { $0 }.joined(separator: ", ")
-            guard let snapshot = record.state.snapshot else { return "\(name): checking" }
-            guard let window = snapshot.tightestWindow else { return "\(name): no limit reported" }
-            guard let percent = window.percentLabel(at: now) else { return "\(name): \(window.label) has reset" }
-            return "\(name): \(percent) of \(window.label)"
+            return "\(name): \(Self.usage(of: record, now: now, includeCountdown: false))"
         }.joined(separator: "\n")
         button.toolTip = summary.isEmpty ? "SideBarAI" : summary
         button.setAccessibilityLabel(summary.isEmpty ? "SideBarAI" : "SideBarAI\n" + summary)
@@ -234,15 +255,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     /// Only worth the space when the provider has several accounts.
     private func accountLabel(for record: ProviderRecord) -> String? {
-        store.shownRecords.count(where: { $0.provider == record.provider }) > 1 ? record.displayAccountLabel : nil
+        let shown = store.accounts.count { $0.provider == record.provider && store.settings.isShown($0) }
+        return shown > 1 ? record.displayAccountLabel : nil
     }
 
-    private static func usage(of record: ProviderRecord, now: Date) -> String {
+    static func usage(of record: ProviderRecord, now: Date, includeCountdown: Bool = true) -> String {
         guard let snapshot = record.state.snapshot else { return "Checking…" }
-        guard let window = snapshot.tightestWindow else { return "No limit reported" }
-        guard let percent = window.percentLabel(at: now) else { return "\(window.label) has reset" }
-        let usage = "\(window.label) \(percent) used"
-        guard let resetDate = window.resetDate else { return usage }
+        let age = record.staleReason == nil ? "" : ", read \(snapshot.updatedAt.formatted(date: .omitted, time: .shortened))"
+        guard let window = snapshot.tightestWindow(at: now) else { return "No limit reported" + age }
+        guard !window.hasReset(at: now) else { return "\(window.label) has reset" + age }
+        guard let percent = window.percentLabel(at: now) else { return "No limit reported" + age }
+        let usage = "\(window.label) \(percent) used" + age
+        guard includeCountdown, let resetDate = window.resetDate else { return usage }
         return "\(usage), resets in \(UsageDuration.label(seconds: resetDate.timeIntervalSince(now)))"
     }
 

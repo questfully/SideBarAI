@@ -1,29 +1,81 @@
+import CryptoKit
 import Foundation
+
+struct OMPAccountIdentity: Equatable, Sendable {
+    let provider: String
+    let accountID: String?
+    let email: String?
+    let organizationID: String?
+    let projectID: String?
+
+    init(
+        provider: String,
+        accountID: String? = nil,
+        email: String? = nil,
+        organizationID: String? = nil,
+        projectID: String? = nil
+    ) {
+        self.provider = provider.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.accountID = accountID?.nonBlank
+        self.email = email?.nonBlank
+        self.organizationID = organizationID?.nonBlank
+        self.projectID = projectID?.nonBlank
+    }
+
+    var credentialPinHash: String? {
+        guard accountID != nil || email != nil else { return nil }
+
+        return sha256Hex([
+            provider,
+            accountID ?? "",
+            email ?? "",
+            organizationID ?? "",
+            projectID ?? ""
+        ].joined(separator: "\u{0}"))
+    }
+}
+
+/// Identity only: OMP owns credentials, login selection and usage requests.
+struct OMPAccount: Equatable, Sendable {
+    let provider: Provider
+    /// Alert state is stored under this ID, so its format must not change.
+    let recordID: String
+    let identity: OMPAccountIdentity
+    let label: String?
+    let planLabel: String?
+    let localOwners: Set<String>
+    /// OMP can no longer use this login.
+    let isDisabled: Bool
+}
 
 actor OMPUsageSource {
     private let runner: any UsageCommandRunning
-    private let modelUsageSource: OMPModelUsageSource
     private let cacheLifetime: TimeInterval
     private var cachedDocument: OMPUsageDocument?
     private var cachedAt: Date?
     private var inFlight: Task<OMPUsageDocument, Error>?
 
-    init(
-        runner: any UsageCommandRunning = ProcessUsageCommandRunner(),
-        modelUsageSource: OMPModelUsageSource = OMPModelUsageSource(),
-        cacheLifetime: TimeInterval = 2
-    ) {
+    init(runner: any UsageCommandRunning = ProcessUsageCommandRunner(), cacheLifetime: TimeInterval = 2) {
         self.runner = runner
-        self.modelUsageSource = modelUsageSource
         self.cacheLifetime = cacheLifetime
     }
 
-    func reports() async throws -> [OMPUsageReport] {
-        try await document().reports
+    /// Every account OMP reports, with or without quota data.
+    func accounts() async throws -> [OMPAccount] {
+        try await document().accounts
     }
 
-    func codexAccounts() async throws -> [CodexAccount] {
-        try await document().codexAccounts()
+    /// nil: OMP knows the account but has no quota for it.
+    func snapshot(for account: OMPAccount) async throws -> UsageSnapshot? {
+        try await document().reports[account.recordID]?.snapshot(for: account)
+    }
+
+    /// OMP's login for the same Claude account a Claude Code login uses. Both IDs must match.
+    func claudeAccount(accountID: String, organizationID: String?) async throws -> OMPAccount? {
+        let matches = try await accounts().filter {
+            $0.provider == .claude && $0.identity.accountID == accountID && $0.identity.organizationID == organizationID
+        }
+        return matches.first { !$0.isDisabled } ?? matches.first
     }
 
     private func document() async throws -> OMPUsageDocument {
@@ -34,8 +86,7 @@ actor OMPUsageSource {
         if let inFlight { return try await inFlight.value }
         let runner = runner
         let task = Task<OMPUsageDocument, Error> {
-            let data = try await runner.run()
-            return try OMPUsageParser.parse(data)
+            try OMPUsageDocument(await runner.run(), now: Date())
         }
         inFlight = task
         do {
@@ -50,37 +101,124 @@ actor OMPUsageSource {
             throw error
         }
     }
+}
 
-    func snapshot(for account: CodexAccount) async -> UsageSnapshot? {
-        try? await usage(for: account)
-    }
+private struct OMPUsageDocument: Sendable {
+    private static let disabledLoginLifetime: TimeInterval = 30 * 24 * 60 * 60
 
-    func usage(for account: CodexAccount) async throws -> UsageSnapshot? {
-        let reports = try await reports()
-        guard let report = reports.lazy.filter({ $0.matches(account) }).max(by: {
-            ($0.fetchedAt?.value ?? 0) < ($1.fetchedAt?.value ?? 0)
-        }), let snapshot = report.snapshot(for: account) else { return nil }
-        guard let identity = report.accountIdentity else { return snapshot }
-        let modelUsage = await modelUsageSource.report(for: identity)
-        return snapshot.withModelUsage(modelUsage)
-    }
+    let accounts: [OMPAccount]
+    /// The newest report of each account, by record ID.
+    let reports: [String: OMPUsageReport]
 
-    /// Claude Code OAuth exposes no account identity, so local OMP history is attached
-    /// only when OMP has exactly one Anthropic account; otherwise ownership is ambiguous.
-    func anthropicModelUsage() async -> OMPModelUsageReport? {
-        guard let reports = try? await reports() else { return nil }
-        let anthropic = reports.filter { $0.provider.caseInsensitiveCompare("anthropic") == .orderedSame }
-        guard anthropic.count == 1, let identity = anthropic[0].accountIdentity else { return nil }
-        return await modelUsageSource.report(for: identity)
+    init(_ data: Data, now: Date) throws {
+        let payload: OMPUsagePayload
+        do {
+            payload = try JSONDecoder().decode(OMPUsagePayload.self, from: data)
+        } catch {
+            throw UsageCommandError.invalidOutput
+        }
+
+        // The first login of an account wins: newest report, then no report, then disabled.
+        var logins: [String: OMPLogin] = [:]
+        var reports: [String: OMPUsageReport] = [:]
+        func add(_ login: OMPLogin) {
+            // An account that signed in again keeps the requests made with its older credential.
+            logins[login.recordID, default: login].localOwners.formUnion(login.localOwners)
+        }
+        for report in payload.reports.sorted(by: { ($0.fetchedAt?.value ?? 0) > ($1.fetchedAt?.value ?? 0) }) {
+            let login = try OMPLogin(ompID: report.provider, metadata: report.metadata ?? OMPUsageMetadata())
+            add(login)
+            if reports[login.recordID] == nil { reports[login.recordID] = report }
+        }
+        for row in payload.accountsWithoutUsage {
+            add(try OMPLogin(ompID: row.provider, metadata: row.metadata))
+        }
+        for row in payload.disabledCredentials {
+            let disabledAt = row.disabledAt ?? now
+            // A dead login that cannot be told apart is no reason to lose the working ones.
+            guard now.timeIntervalSince(disabledAt) <= Self.disabledLoginLifetime,
+                  let login = try? OMPLogin(ompID: row.provider, metadata: row.metadata, isDisabled: true) else { continue }
+            add(login)
+        }
+
+        self.reports = reports
+        accounts = Dictionary(grouping: logins.values) { [$0.provider.rawValue, $0.baseLabel ?? ""] }
+            .values
+            .flatMap { namesakes in namesakes.map { $0.account(needsWorkspace: namesakes.count > 1) } }
+            .sorted { $0.recordID < $1.recordID }
     }
 }
 
-struct OMPUsageDocument: Decodable, Sendable {
+private struct OMPLogin {
+    let provider: Provider
+    let recordID: String
+    let identity: OMPAccountIdentity
+    let metadata: OMPUsageMetadata
+    let isDisabled: Bool
+    var localOwners: Set<String>
+
+    init(ompID: String, metadata: OMPUsageMetadata, isDisabled: Bool = false) throws {
+        let ompID = ompID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let provider = Provider(ompID: ompID)
+        let identity = metadata.identity(ompID: ompID, email: metadata.email?.lowercased())
+        // A workspace ID alone cannot distinguish its different members.
+        let isIdentified = identity.accountID != nil || identity.email != nil
+        // Losing a Codex account, or giving it another ID, would look like a logout.
+        if provider == .chatgpt, !isIdentified || metadata.hasMalformedIdentity {
+            throw UsageCommandError.invalidOutput
+        }
+
+        if isIdentified {
+            // Length prefixes keep identity components unambiguous, including unusual strings.
+            let components = [identity.provider, identity.accountID ?? "", identity.email ?? "",
+                              identity.organizationID ?? "", identity.projectID ?? ""]
+            recordID = "\(provider.rawValue):omp-" + sha256Hex(components.map { "\($0.utf8.count):\($0)" }.joined())
+        } else if let credentialID = metadata.credentialID {
+            recordID = "\(provider.rawValue):omp-\(credentialID)"
+        } else {
+            recordID = "\(provider.rawValue):omp"
+        }
+
+        var owners = Set<String>()
+        // OMP hashes the e-mail as it was stored, not lowercased.
+        if let pin = metadata.identity(ompID: ompID, email: metadata.email).credentialPinHash {
+            owners.insert("pin:\(pin)")
+        }
+        if let credentialID = metadata.credentialID { owners.insert("cred:\(ompID):\(credentialID)") }
+        if provider == .chatgpt, let accountID = identity.accountID { owners.insert("chatgpt:\(accountID)") }
+
+        self.provider = provider
+        self.identity = identity
+        self.metadata = metadata
+        self.isDisabled = isDisabled
+        localOwners = owners
+    }
+
+    var baseLabel: String? { identity.email ?? identity.accountID }
+
+    func account(needsWorkspace: Bool) -> OMPAccount {
+        let workspace = needsWorkspace
+            ? [metadata.organizationName?.nonBlank ?? identity.organizationID, identity.projectID]
+            : []
+        return OMPAccount(
+            provider: provider,
+            recordID: recordID,
+            identity: identity,
+            label: baseLabel.map { ([$0] + workspace.compactMap { $0 }).joined(separator: " · ") },
+            planLabel: metadata.plan,
+            localOwners: localOwners,
+            isDisabled: isDisabled
+        )
+    }
+}
+
+private struct OMPUsagePayload: Decodable {
     let reports: [OMPUsageReport]
-    let accountsWithoutUsage: [OMPUnreportedAccount]
+    let accountsWithoutUsage: [OMPAccountRow]
+    let disabledCredentials: [OMPAccountRow]
 
     private enum CodingKeys: String, CodingKey {
-        case reports, accountsWithoutUsage
+        case reports, accountsWithoutUsage, disabledCredentials
     }
 
     init(from decoder: Decoder) throws {
@@ -88,44 +226,85 @@ struct OMPUsageDocument: Decodable, Sendable {
         // Losing an invalid account row would look like a logout to the live store.
         // Limits within a valid report remain independently salvageable.
         reports = try container.decode([OMPUsageReport].self, forKey: .reports)
-        accountsWithoutUsage = try container.decodeIfPresent([OMPUnreportedAccount].self, forKey: .accountsWithoutUsage) ?? []
-    }
-
-    func codexAccounts() throws -> [CodexAccount] {
-        var accounts: [CodexAccount] = []
-        var seen = Set<String>()
-        func append(_ metadata: OMPUsageMetadata?) throws {
-            guard let metadata, let account = CodexAccount.from(metadata: metadata) else {
-                throw UsageCommandError.invalidOutput
-            }
-            if seen.insert(account.recordID).inserted { accounts.append(account) }
-        }
-        for report in reports.sorted(by: { ($0.fetchedAt?.value ?? 0) > ($1.fetchedAt?.value ?? 0) })
-            where report.provider.caseInsensitiveCompare("openai-codex") == .orderedSame {
-            try append(report.metadata)
-        }
-        for account in accountsWithoutUsage
-            where account.provider.caseInsensitiveCompare("openai-codex") == .orderedSame {
-            try append(account.metadata)
-        }
-        return accounts.sorted { $0.recordID < $1.recordID }
+        accountsWithoutUsage = try container.decodeIfPresent([OMPAccountRow].self, forKey: .accountsWithoutUsage) ?? []
+        disabledCredentials = (try? container.decode(
+            LossyDecodableArray<OMPAccountRow>.self, forKey: .disabledCredentials
+        ))?.values ?? []
     }
 }
 
-struct OMPUnreportedAccount: Decodable, Sendable {
+/// An account without a report: signed in but without quota, or disabled.
+private struct OMPAccountRow: Decodable {
     let provider: String
     let metadata: OMPUsageMetadata
+    let disabledAt: Date?
 
-    private enum CodingKeys: String, CodingKey { case provider }
+    private enum CodingKeys: String, CodingKey {
+        case provider, id, disabledAtMs
+    }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         provider = try container.decode(String.self, forKey: .provider)
-        metadata = try OMPUsageMetadata(from: decoder)
+        var metadata = try OMPUsageMetadata(from: decoder)
+        // Disabled rows are credentials themselves, so theirs is plain `id`.
+        if metadata.credentialID == nil { metadata.credentialID = container.wholeNumber(forKey: .id) }
+        self.metadata = metadata
+        disabledAt = UsageDateParser.epoch((try? container.decode(FlexibleDouble.self, forKey: .disabledAtMs))?.value)
     }
 }
 
-struct OMPUsageReport: Decodable, Sendable {
+private struct OMPUsageMetadata: Sendable {
+    var accountID: String?
+    var email: String?
+    var organizationID: String?
+    var projectID: String?
+    var organizationName: String?
+    var plan: String?
+    var credentialID: Int?
+    /// An identity field was there but could not be read.
+    var hasMalformedIdentity = false
+
+    func identity(ompID: String, email: String?) -> OMPAccountIdentity {
+        OMPAccountIdentity(
+            provider: ompID,
+            accountID: accountID,
+            email: email,
+            organizationID: organizationID,
+            projectID: projectID
+        )
+    }
+}
+
+extension OMPUsageMetadata: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case accountId, email, orgId, projectId, orgName, planType, subscriptionPlan, credentialId
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        var isMalformed = false
+        func identityField(_ key: CodingKeys) -> String? {
+            do {
+                return try container.decodeIfPresent(String.self, forKey: key)
+            } catch {
+                isMalformed = true
+                return nil
+            }
+        }
+        accountID = identityField(.accountId)
+        email = identityField(.email)
+        organizationID = identityField(.orgId)
+        projectID = identityField(.projectId)
+        organizationName = try? container.decode(String.self, forKey: .orgName)
+        plan = (try? container.decode(String.self, forKey: .planType))?.nonBlank
+            ?? (try? container.decode(String.self, forKey: .subscriptionPlan))?.nonBlank
+        credentialID = container.wholeNumber(forKey: .credentialId)
+        hasMalformedIdentity = isMalformed
+    }
+}
+
+private struct OMPUsageReport: Decodable, Sendable {
     let provider: String
     let fetchedAt: FlexibleDouble?
     let limits: [OMPUsageLimit]
@@ -133,288 +312,163 @@ struct OMPUsageReport: Decodable, Sendable {
     let resetCredits: OMPResetCredits?
 
     private enum CodingKeys: String, CodingKey {
-        case provider
-        case fetchedAt
-        case limits
-        case metadata
-        case resetCredits
+        case provider, fetchedAt, limits, metadata, resetCredits
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         provider = try container.decode(String.self, forKey: .provider)
         fetchedAt = try? container.decode(FlexibleDouble.self, forKey: .fetchedAt)
-        limits = (try? container
-            .decodeIfPresent(LossyDecodableArray<OMPUsageLimit>.self, forKey: .limits))?
-            .values ?? []
-        metadata = try container.decodeIfPresent(OMPUsageMetadata.self, forKey: .metadata)
+        limits = (try? container.decode(LossyDecodableArray<OMPUsageLimit>.self, forKey: .limits))?.values ?? []
+        metadata = try? container.decode(OMPUsageMetadata.self, forKey: .metadata)
         resetCredits = try? container.decode(OMPResetCredits.self, forKey: .resetCredits)
     }
-    var accountIdentity: OMPAccountIdentity? {
-        guard let metadata else { return nil }
-        return OMPAccountIdentity(
-            provider: provider,
-            accountID: metadata.accountId,
-            email: metadata.email,
-            organizationID: metadata.organizationID,
-            projectID: metadata.projectID
-        )
-    }
 
-    func snapshot(for account: CodexAccount) -> UsageSnapshot? {
-        guard provider.caseInsensitiveCompare("openai-codex") == .orderedSame,
-              matches(account) else {
-            return nil
-        }
-
-        var usedWindowIDs = Set<String>()
-        let windows = limits.enumerated().compactMap { index, limit -> UsageWindow? in
-            guard let window = limit.usageWindow(index: index) else { return nil }
-            let uniqueID = uniqueWindowID(window.id, usedIDs: &usedWindowIDs)
-            guard uniqueID != window.id else { return window }
-            return UsageWindow(
-                id: uniqueID,
-                label: window.label,
-                used: window.used,
-                limit: window.limit,
-                unit: window.unit,
-                resetDate: window.resetDate,
-                providerReportedPercentage: window.providerReportedPercentage,
-                periodSeconds: window.periodSeconds
-            )
+    func snapshot(for account: OMPAccount) -> UsageSnapshot? {
+        let labels = limits.compactMap { $0.usageWindow()?.label }
+        let windows = limits.compactMap { limit -> UsageWindow? in
+            guard let window = limit.usageWindow() else { return nil }
+            // Some providers report one window per model or product; only OMP's own label tells them apart.
+            let isShared = labels.filter { $0 == window.label }.count > 1
+            return isShared ? limit.usageWindow(label: limit.ownLabel) : window
         }
         guard !windows.isEmpty else { return nil }
 
         return UsageSnapshot(
             windows: windows,
-            updatedAt: fetchedAt
-                .flatMap { UsageDateParser.epoch($0.value) }
-                ?? Date(),
-            accountLabel: account.accountLabel ?? account.email,
-            planLabel: metadata?.planType ?? account.planLabel,
-            sourceLabel: "OMP usage --json",
-            savedResetCount: resetCredits?.availableCount
+            updatedAt: UsageDateParser.epoch(fetchedAt?.value) ?? Date(),
+            accountLabel: account.label,
+            planLabel: account.planLabel,
+            sourceLabel: "OMP",
+            savedResets: resetCredits?.savedResets
         )
-    }
-
-    func matches(_ account: CodexAccount) -> Bool {
-        guard provider.caseInsensitiveCompare("openai-codex") == .orderedSame,
-              let metadata else { return false }
-        let identity = OMPAccountIdentity(
-            provider: "openai-codex",
-            accountID: metadata.accountId,
-            email: metadata.email?.lowercased(),
-            organizationID: metadata.organizationID,
-            projectID: metadata.projectID
-        )
-        // No email/account-ID fallback: both the user and workspace must agree.
-        return (identity.accountID != nil || identity.email != nil) && identity == account.identity
-    }
-
-    private func uniqueWindowID(_ id: String, usedIDs: inout Set<String>) -> String {
-        guard !usedIDs.contains(id) else {
-            var suffix = 2
-            var candidate = "\(id)-\(suffix)"
-            while usedIDs.contains(candidate) {
-                suffix += 1
-                candidate = "\(id)-\(suffix)"
-            }
-            usedIDs.insert(candidate)
-            return candidate
-        }
-        usedIDs.insert(id)
-        return id
     }
 }
 
-struct OMPResetCredits: Decodable, Sendable {
-    let availableCount: Int?
+private struct OMPResetCredits: Decodable, Sendable {
+    struct Credit: Decodable, Sendable {
+        let usable: Bool?
+        let status: String?
+        let remainingCount: FlexibleDouble?
+        let expiresAt: String?
+    }
+
+    let count: Int
+    let credits: [Credit]
 
     private enum CodingKeys: String, CodingKey {
-        case availableCount
+        case redeemableCount, availableCount, credits
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        guard let rawValue = try? container.decode(FlexibleDouble.self, forKey: .availableCount),
-              rawValue.value.isFinite,
-              rawValue.value >= 0,
-              rawValue.value.rounded(.towardZero) == rawValue.value,
-              let count = Int(exactly: rawValue.value) else {
-            availableCount = nil
-            return
-        }
-        availableCount = count
+        count = container.wholeNumber(forKey: .redeemableCount) ?? container.wholeNumber(forKey: .availableCount) ?? 0
+        credits = (try? container.decode(LossyDecodableArray<Credit>.self, forKey: .credits))?.values ?? []
+    }
+
+    var savedResets: SavedResets? {
+        guard count > 0 else { return nil }
+        let usable = credits.filter { $0.usable == true }
+        let spendable = usable.isEmpty
+            ? credits.filter { $0.status == "available" && ($0.remainingCount?.value ?? 0) > 0 }
+            : usable
+        return SavedResets(count: count, expiresAt: spendable.compactMap { UsageDateParser.iso8601($0.expiresAt) }.min())
     }
 }
 
-struct OMPUsageLimit: Decodable, Sendable {
+private struct OMPUsageLimit: Decodable, Sendable {
+    struct Scope: Decodable, Sendable {
+        let windowId: String?
+    }
+
+    struct Window: Decodable, Sendable {
+        let id: String?
+        let label: String?
+        let durationMs: FlexibleDouble?
+        let resetsAt: FlexibleDouble?
+    }
+
     let id: String?
     let label: String?
-    let scope: OMPUsageScope?
-    let window: OMPUsageWindow?
+    let scope: Scope?
+    let window: Window?
     let amount: OMPUsageAmount?
-    let status: String?
 
-    func usageWindow(index _: Int) -> UsageWindow? {
-        // Status describes quota state; it does not invalidate the reported window.
-        guard let amount,
-              let unitValue = amount.unit?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              let unit = UsageUnit(rawValue: unitValue) else {
-            return nil
-        }
-
-        let rawLimit = amount.limit?.value
-        if let rawLimit,
-           !rawLimit.isFinite || rawLimit <= 0 {
-            return nil
-        }
-
-        var used: Double
-        let limit: Double?
-        let usedIsFraction: Bool
-        if unit == .percent {
-            if let fraction = amount.usedFraction?.value,
-               fraction.isFinite,
-               (0...1).contains(fraction) {
-                used = fraction * 100
-                usedIsFraction = true
-            } else if let value = amount.used?.value,
-                      value.isFinite,
-                      value >= 0 {
-                used = value
-                usedIsFraction = false
-            } else {
-                return nil
-            }
-
-            if rawLimit == 1 {
-                limit = 100
-                if !usedIsFraction, used <= 1 {
-                    used *= 100
-                }
-            } else {
-                limit = rawLimit
-            }
-        } else {
-            guard let value = amount.used?.value,
-                  value.isFinite,
-                  value >= 0 else {
-                return nil
-            }
-            used = value
-            usedIsFraction = false
-            limit = rawLimit
-        }
-        guard used.isFinite,
-              used >= 0,
-              limit?.isFinite ?? true else {
-            return nil
-        }
-
-        let periodSeconds: Double?
-        if let value = window?.durationMs?.value,
-           value.isFinite,
-           value > 0 {
-            let seconds = value / 1_000
-            periodSeconds = seconds.isFinite && seconds > 0 ? seconds : nil
-        } else {
-            periodSeconds = nil
-        }
-        let resetDate: Date?
-        if let value = window?.resetsAt?.value {
-            resetDate = UsageDateParser.epoch(value)
-        } else {
-            resetDate = nil
-        }
-        let baseID = normalized(id)
-            ?? normalized(window?.id)
-            ?? normalized(scope?.windowId)
-            ?? normalized(label)
-            ?? normalized(window?.label)
-            ?? "usage"
-        let displayLabel = normalized(label)
-            ?? normalized(window?.label)
-            ?? baseID
+    /// nil when the amount is unusable or the row is only a placeholder.
+    func usageWindow(label customLabel: String? = nil) -> UsageWindow? {
+        guard let reading = amount?.reading else { return nil }
+        let periodSeconds = window?.durationMs.flatMap { $0.value > 0 ? $0.value / 1_000 : nil }
+        let resetDate = UsageDateParser.epoch(window?.resetsAt?.value)
+        guard periodSeconds != nil || resetDate != nil || reading.used > 0 else { return nil }
 
         return UsageWindow(
-            id: baseID,
-            label: displayLabel,
-            used: used,
-            limit: limit,
-            unit: unit,
+            id: id?.nonBlank ?? window?.id?.nonBlank ?? scope?.windowId?.nonBlank ?? label?.nonBlank ?? "usage",
+            label: customLabel ?? displayLabel(periodSeconds: periodSeconds),
+            used: reading.used,
+            limit: reading.limit,
+            unit: reading.unit,
             resetDate: resetDate,
-            providerReportedPercentage: unit == .percent,
             periodSeconds: periodSeconds
         )
     }
 
-    private func normalized(_ value: String?) -> String? {
-        guard let value else { return nil }
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+    /// OMP's label without the provider name the card already shows.
+    var ownLabel: String {
+        let text = label?.nonBlank ?? window?.label?.nonBlank ?? id?.nonBlank ?? "Usage"
+        return text.hasPrefix("Claude ") ? String(text.dropFirst("Claude ".count)) : text
+    }
+
+    private func displayLabel(periodSeconds: Double?) -> String {
+        guard let period = UsageWindow.periodLabel(seconds: periodSeconds) else { return Self.sentenceCase(ownLabel) }
+        // "Claude 7 Day (Fable)" names a model, "Grok Build (Weekly)" only repeats the period.
+        guard ownLabel.hasSuffix(")"), let open = ownLabel.lastIndex(of: "("),
+              let name = String(ownLabel[open...].dropFirst().dropLast()).nonBlank,
+              name.caseInsensitiveCompare(period) != .orderedSame else {
+            return period
+        }
+        return "\(period) · \(name)"
+    }
+
+    /// Lowercases later words, but not ones with capitals inside, such as "AI".
+    private static func sentenceCase(_ text: String) -> String {
+        let lowered = text.split(separator: " ").map { word in
+            word.dropFirst().contains(where: \.isUppercase) ? String(word) : word.lowercased()
+        }.joined(separator: " ")
+        return text.prefix(1).uppercased() + lowered.dropFirst()
     }
 }
 
-struct OMPUsageScope: Decodable, Sendable {
-    let provider: String?
-    let accountId: String?
-    let tier: String?
-    let modelId: String?
-    let windowId: String?
-}
-
-struct OMPUsageWindow: Decodable, Sendable {
-    let id: String?
-    let label: String?
-    let durationMs: FlexibleDouble?
-    let resetsAt: FlexibleDouble?
-}
-
-struct OMPUsageAmount: Decodable, Sendable {
+private struct OMPUsageAmount: Decodable, Sendable {
     let used: FlexibleDouble?
     let limit: FlexibleDouble?
     let usedFraction: FlexibleDouble?
     let unit: String?
-}
 
-struct OMPUsageMetadata: Decodable, Sendable {
-    let planType: String?
-    let allowed: Bool?
-    let limitReached: Bool?
-    let email: String?
-    let accountId: String?
-    let organizationID: String?
-    let organizationName: String?
-    let projectID: String?
+    var reading: (used: Double, limit: Double?, unit: UsageUnit)? {
+        let used = self.used.flatMap { $0.value >= 0 ? $0.value : nil }
+        let limit = self.limit?.value
+        if let limit, limit <= 0 { return nil }
+        let unit = self.unit?.nonBlank?.lowercased()
 
-    private enum CodingKeys: String, CodingKey {
-        case planType, allowed, limitReached, email, accountId
-        case organizationID = "orgId"
-        case organizationName = "orgName"
-        case projectID = "projectId"
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        planType = try? container.decode(String.self, forKey: .planType)
-        allowed = try? container.decode(Bool.self, forKey: .allowed)
-        limitReached = try? container.decode(Bool.self, forKey: .limitReached)
-        email = try container.decodeIfPresent(String.self, forKey: .email)
-        accountId = try container.decodeIfPresent(String.self, forKey: .accountId)
-        organizationID = try container.decodeIfPresent(String.self, forKey: .organizationID)
-        organizationName = try? container.decode(String.self, forKey: .organizationName)
-        projectID = try container.decodeIfPresent(String.self, forKey: .projectID)
-    }
-}
-
-enum OMPUsageParser {
-    static func parse(_ data: Data) throws -> OMPUsageDocument {
-        do {
-            return try JSONDecoder().decode(OMPUsageDocument.self, from: data)
-        } catch {
-            throw UsageCommandError.invalidOutput
+        if let used {
+            if unit == "usd" { return (used, limit, .currency) }
+            if let limit, unit == "tokens" { return (used, limit, .tokens) }
+            if let limit, unit == "requests" { return (used, limit, .requests) }
         }
+        guard let percent = self.percent(used: used, limit: limit, isPercentage: unit == "percent"),
+              percent.isFinite else {
+            return nil
+        }
+        return (percent, 100, .percent)
+    }
+
+    private func percent(used: Double?, limit: Double?, isPercentage: Bool) -> Double? {
+        if let fraction = usedFraction?.value, (0...1).contains(fraction) { return fraction * 100 }
+        guard let used else { return nil }
+        guard let limit else { return isPercentage ? used : nil }
+        // With a limit of 1, a percentage arrives either as a fraction or already scaled.
+        if isPercentage, limit == 1, used > 1 { return used }
+        return used * 100 / limit
     }
 }
 
@@ -433,11 +487,28 @@ private struct LossyDecodableArray<Value: Decodable>: Decodable {
         var container = try decoder.unkeyedContainer()
         var values: [Value] = []
         while !container.isAtEnd {
-            let element = try container.decode(LossyDecodable<Value>.self)
-            if let value = element.value {
+            if let value = try container.decode(LossyDecodable<Value>.self).value {
                 values.append(value)
             }
         }
         self.values = values
     }
+}
+
+private extension KeyedDecodingContainer {
+    func wholeNumber(forKey key: Key) -> Int? {
+        (try? decode(FlexibleDouble.self, forKey: key)).flatMap { Int(exactly: $0.value) }
+    }
+}
+
+private extension String {
+    /// Trimmed, or nil when nothing is left.
+    var nonBlank: String? {
+        let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+private func sha256Hex(_ text: String) -> String {
+    SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", Int($0)) }.joined()
 }

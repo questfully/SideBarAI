@@ -1,254 +1,142 @@
 import Foundation
+import os
 import Testing
 @testable import SideBarAI
 
 @Suite(.serialized)
 @MainActor
 struct ClaudeAdapterTests {
+    private static let keychainKey = "SideBarAI.claudeKeychainAccessEnabled"
+    private static let usagePath = "/api/oauth/usage"
+    private static let usage = #"{"five_hour":{"utilization":42,"resets_at":"2030-01-01T00:00:00Z"}}"#
+    private static let now = Date(timeIntervalSince1970: 1_800_000_000)
+
     @Test
-    func providerAdaptersWithoutUsableCredentialsAreInactive() throws {
+    func missingClaudeCodeIsNotInstalled() async throws {
         let home = try makeHome()
         defer { try? FileManager.default.removeItem(at: home) }
-        let reader = LocalCredentialReader(homeDirectoryURL: home)
-        let suiteName = "SideBarAITests.ProviderActivity.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            Issue.record("Expected test defaults suite")
-            return
-        }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let (settings, suite) = try makeSettings()
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let adapter = keychainAdapter(home: home, defaults: settings.defaults, recorder: KeychainReaderRecorder(data: nil))
 
-        let claude = ClaudeUsageAdapter(
-            credentials: reader,
-            defaults: defaults,
-            keychainReader: { _ in nil }
-        )
-        let antigravity = AntigravityUsageAdapter()
+        let problem = await adapter.fetch().problem
+        #expect(problem?.kind == .notInstalled)
+        #expect(problem?.command == "claude")
 
-        #expect(!claude.isActive)
-        #expect(!antigravity.isActive)
+        try write("{}", to: home.appendingPathComponent(".claude.json"))
+        #expect(await adapter.fetch().problem?.kind == .keychain)
+    }
 
-        try write(
-            "{\"claudeAiOauth\":{\"accessToken\":\"expired-token\",\"expiresAt\":1}}",
-            to: home.appendingPathComponent(".claude/.credentials.json")
-        )
-        let expiredClaude = ClaudeUsageAdapter(
-            credentials: reader,
-            defaults: defaults,
-            keychainReader: { _ in nil }
-        )
-        #expect(!expiredClaude.isActive)
+    @Test
+    func expiredFileLoginAsksToRenewIt() async throws {
+        let home = try makeClaudeHome(credentials: #"{"claudeAiOauth":{"accessToken":"expired-token","expiresAt":1}}"#)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let adapter = ClaudeUsageAdapter(credentials: LocalCredentialReader(homeDirectoryURL: home))
+
+        let problem = await adapter.fetch().problem
+        #expect(problem?.kind == .signIn)
+        #expect(problem?.message.contains("expired") == true)
+        #expect(problem?.command == "claude")
     }
 
     @Test
     func explicitClaudeKeychainAuthorizationEnablesLaterNoninteractiveFetch() async throws {
-        let home = try makeHome()
+        let home = try makeClaudeHome()
         defer { try? FileManager.default.removeItem(at: home) }
-        let suiteName = "SideBarAITests.ClaudeKeychainAuthorized.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            Issue.record("Expected test defaults suite")
-            return
-        }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let keychainData = Data("{\"claudeAiOauth\":{\"accessToken\":\"fixture-token\"}}".utf8)
-        let recorder = KeychainReaderRecorder(data: keychainData)
-        let session = fixtureSession([
-            "/api/oauth/usage": "{\"five_hour\":{\"utilization\":42,\"resets_at\":\"2030-01-01T00:00:00Z\"}}"
-        ])
-        let adapter = ClaudeUsageAdapter(
-            http: UsageHTTPClient(session: session),
-            credentials: LocalCredentialReader(homeDirectoryURL: home),
-            defaults: defaults,
-            keychainReader: { allowInteraction in
-                recorder.values.append(allowInteraction)
-                return recorder.data
-            }
-        )
+        let (settings, suite) = try makeSettings()
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let recorder = KeychainReaderRecorder(data: Self.keychainLogin)
+        let adapter = keychainAdapter(home: home, defaults: settings.defaults, recorder: recorder)
 
         #expect(adapter.authorizeKeychainAccess())
-        #expect(defaults.bool(forKey: "SideBarAI.claudeKeychainAccessEnabled"))
-        let state = await adapter.fetch()
-
-        guard case let .usage(snapshot) = state else {
-            Issue.record("Expected Claude usage after explicit authorization, got \(state)")
-            return
-        }
-        #expect(snapshot.windows.first?.percentUsed == 42)
-
-        guard case .usage = await adapter.fetch() else {
-            Issue.record("Expected cached Claude credentials on repeated fetch")
-            return
-        }
+        #expect(settings.defaults.bool(forKey: Self.keychainKey))
+        #expect(await adapter.fetch().snapshot?.windows.first?.percentUsed == 42)
+        #expect(await adapter.fetch().snapshot != nil)
         #expect(recorder.values == [true])
     }
 
     @Test
     func persistedClaudeKeychainAccessReadsSilently() async throws {
-        let home = try makeHome()
+        let home = try makeClaudeHome()
         defer { try? FileManager.default.removeItem(at: home) }
-        let suiteName = "SideBarAITests.ClaudeKeychainCached.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            Issue.record("Expected test defaults suite")
-            return
-        }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        defaults.set(true, forKey: "SideBarAI.claudeKeychainAccessEnabled")
-
-        let keychainData = Data("{\"claudeAiOauth\":{\"accessToken\":\"fixture-token\"}}".utf8)
-        let recorder = KeychainReaderRecorder(data: keychainData)
-        let session = fixtureSession([
-            "/api/oauth/usage": "{\"five_hour\":{\"utilization\":42,\"resets_at\":\"2030-01-01T00:00:00Z\"}}"
-        ])
-        let adapter = ClaudeUsageAdapter(
-            http: UsageHTTPClient(session: session),
-            credentials: LocalCredentialReader(homeDirectoryURL: home),
-            defaults: defaults,
-            keychainReader: { allowInteraction in
-                recorder.values.append(allowInteraction)
-                return recorder.data
-            }
-        )
+        let (settings, suite) = try makeSettings(seed: [Self.keychainKey: true])
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let recorder = KeychainReaderRecorder(data: Self.keychainLogin)
+        let adapter = keychainAdapter(home: home, defaults: settings.defaults, recorder: recorder)
 
         #expect(adapter.keychainAccessEnabled)
         #expect(!adapter.keychainAccessAuthorizedForRun)
-        guard case .usage = await adapter.fetch() else {
-            Issue.record("Expected silent Keychain read to recover Claude usage")
-            return
-        }
+        #expect(await adapter.fetch().snapshot != nil)
         #expect(adapter.keychainAccessAuthorizedForRun)
+        #expect(!recorder.values.isEmpty)
         #expect(recorder.values.allSatisfy { !$0 })
     }
 
     @Test
     func deniedSilentClaudeKeychainReadRequiresExplicitAuthorization() async throws {
-        let home = try makeHome()
+        let home = try makeClaudeHome()
         defer { try? FileManager.default.removeItem(at: home) }
-        let suiteName = "SideBarAITests.ClaudeKeychainDenied.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            Issue.record("Expected test defaults suite")
-            return
-        }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        defaults.set(true, forKey: "SideBarAI.claudeKeychainAccessEnabled")
-
+        let (settings, suite) = try makeSettings(seed: [Self.keychainKey: true])
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
         let recorder = KeychainReaderRecorder(data: nil)
-        let adapter = ClaudeUsageAdapter(
-            credentials: LocalCredentialReader(homeDirectoryURL: home),
-            defaults: defaults,
-            keychainReader: { allowInteraction in
-                recorder.values.append(allowInteraction)
-                return recorder.data
-            }
-        )
+        let adapter = keychainAdapter(home: home, defaults: settings.defaults, recorder: recorder)
 
-        #expect(!adapter.isActive)
-        guard case let .unavailable(message) = await adapter.fetch() else {
-            Issue.record("Expected Claude Keychain access to require explicit authorization")
-            return
-        }
-        #expect(message.contains("choose Use Keychain"))
+        #expect(await adapter.fetch().problem?.kind == .keychain)
         #expect(recorder.values.allSatisfy { !$0 })
     }
 
     @Test
     func disablingClaudeKeychainAccessPreventsFurtherReads() async throws {
-        let home = try makeHome()
+        let home = try makeClaudeHome()
         defer { try? FileManager.default.removeItem(at: home) }
-        let suiteName = "SideBarAITests.ClaudeKeychainDisabled.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            Issue.record("Expected test defaults suite")
-            return
-        }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let keychainData = Data("{\"claudeAiOauth\":{\"accessToken\":\"fixture-token\"}}".utf8)
-        let recorder = KeychainReaderRecorder(data: keychainData)
-        let session = fixtureSession([
-            "/api/oauth/usage": "{\"five_hour\":{\"utilization\":42,\"resets_at\":\"2030-01-01T00:00:00Z\"}}"
-        ])
-        let adapter = ClaudeUsageAdapter(
-            http: UsageHTTPClient(session: session),
-            credentials: LocalCredentialReader(homeDirectoryURL: home),
-            defaults: defaults,
-            keychainReader: { allowInteraction in
-                recorder.values.append(allowInteraction)
-                return recorder.data
-            }
-        )
+        let (settings, suite) = try makeSettings()
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let recorder = KeychainReaderRecorder(data: Self.keychainLogin)
         let store = UsageStore(
-            adapters: [adapter],
-            defaults: defaults,
-            refreshInterval: .seconds(60 * 60)
+            adapters: [keychainAdapter(home: home, defaults: settings.defaults, recorder: recorder)],
+            settings: settings
         )
         defer { store.shutdown() }
         await waitForRefresh(store)
-        #expect(!store.claudeKeychainAuthorizedForRun)
+        #expect(!store.claudeKeychainAuthorized)
 
         store.authorizeClaudeKeychain()
         await waitForRefresh(store)
-        #expect(store.claudeKeychainAccessEnabled)
-        #expect(store.claudeKeychainAuthorizedForRun)
+        #expect(store.claudeKeychainEnabled)
+        #expect(store.claudeKeychainAuthorized)
 
-        store.disableClaudeKeychainAccess()
+        store.disableClaudeKeychain()
         await waitForRefresh(store)
-        guard case let .unavailable(message) = store.record(for: .claude)?.state else {
-            Issue.record("Expected disabled Claude Keychain access to be unavailable")
-            return
-        }
-        #expect(message.contains("Keychain authorization is required"))
+        #expect(store.records.first?.state.problem?.kind == .keychain)
         #expect(recorder.values == [true])
-        #expect(!store.claudeKeychainAccessEnabled)
-        #expect(!store.claudeKeychainAuthorizedForRun)
-        #expect(!defaults.bool(forKey: "SideBarAI.claudeKeychainAccessEnabled"))
+        #expect(!store.claudeKeychainEnabled)
+        #expect(!store.claudeKeychainAuthorized)
+        #expect(!settings.defaults.bool(forKey: Self.keychainKey))
     }
 
     @Test
     func claudeKeychainRequiresExplicitOptIn() async throws {
-        let home = try makeHome()
+        let home = try makeClaudeHome()
         defer { try? FileManager.default.removeItem(at: home) }
-        let suiteName = "SideBarAITests.ClaudeKeychain.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            Issue.record("Expected test defaults suite")
-            return
-        }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let (settings, suite) = try makeSettings()
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let recorder = KeychainReaderRecorder(data: Self.keychainLogin)
+        let adapter = keychainAdapter(home: home, defaults: settings.defaults, recorder: recorder)
 
-        let adapter = ClaudeUsageAdapter(
-            credentials: LocalCredentialReader(homeDirectoryURL: home),
-            defaults: defaults
-        )
-        guard case let .unavailable(message) = await adapter.fetch() else {
-            Issue.record("Expected Claude without opt-in to be unavailable")
-            return
-        }
-        #expect(message.contains("Keychain authorization is required"))
-        #expect(message.contains("Use Keychain"))
+        #expect(await adapter.fetch().problem?.kind == .keychain)
+        #expect(recorder.values.isEmpty)
     }
 
     @Test
     func failedExplicitClaudeKeychainAuthorizationNeverPromptsAgain() async throws {
-        let home = try makeHome()
+        let home = try makeClaudeHome()
         defer { try? FileManager.default.removeItem(at: home) }
-        let suiteName = "SideBarAITests.ClaudeKeychainUnavailable.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            Issue.record("Expected test defaults suite")
-            return
-        }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-        defaults.set(true, forKey: "SideBarAI.claudeKeychainAccessEnabled")
-
+        let (settings, suite) = try makeSettings(seed: [Self.keychainKey: true])
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
         let recorder = KeychainReaderRecorder(data: nil)
-        let adapter = ClaudeUsageAdapter(
-            credentials: LocalCredentialReader(homeDirectoryURL: home),
-            defaults: defaults,
-            keychainReader: { allowInteraction in
-                recorder.values.append(allowInteraction)
-                return recorder.data
-            }
-        )
+        let adapter = keychainAdapter(home: home, defaults: settings.defaults, recorder: recorder)
 
         #expect(!adapter.authorizeKeychainAccess())
-        #expect(!adapter.isActive)
         _ = await adapter.fetch()
         _ = await adapter.fetch()
         #expect(recorder.values.first == true)
@@ -257,149 +145,250 @@ struct ClaudeAdapterTests {
 
     @Test
     func expiredClaudeKeychainCredentialsDoNotAuthorizeExplicitAccess() async throws {
-        let home = try makeHome()
+        let home = try makeClaudeHome()
         defer { try? FileManager.default.removeItem(at: home) }
-        let suiteName = "SideBarAITests.ClaudeKeychainExpired.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            Issue.record("Expected test defaults suite")
-            return
-        }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let keychainData = Data("{\"claudeAiOauth\":{\"accessToken\":\"fixture-token\",\"expiresAt\":1}}".utf8)
-        let recorder = KeychainReaderRecorder(data: keychainData)
-        let adapter = ClaudeUsageAdapter(
-            http: UsageHTTPClient(session: fixtureSession([:])),
-            credentials: LocalCredentialReader(homeDirectoryURL: home),
-            defaults: defaults,
-            keychainReader: { allowInteraction in
-                recorder.values.append(allowInteraction)
-                return recorder.data
-            }
+        let (settings, suite) = try makeSettings()
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let recorder = KeychainReaderRecorder(
+            data: Data(#"{"claudeAiOauth":{"accessToken":"fixture-token","expiresAt":1}}"#.utf8)
         )
         let store = UsageStore(
-            adapters: [adapter],
-            defaults: defaults,
-            refreshInterval: .seconds(60 * 60)
+            adapters: [keychainAdapter(home: home, defaults: settings.defaults, recorder: recorder)],
+            settings: settings
         )
         defer { store.shutdown() }
         await waitForRefresh(store)
 
         store.authorizeClaudeKeychain()
         await waitForRefresh(store)
-
         #expect(recorder.values == [true])
-        #expect(!store.claudeKeychainAccessEnabled)
-        #expect(!store.claudeKeychainAuthorizedForRun)
-        guard case let .unavailable(message) = store.record(for: .claude)?.state else {
-            Issue.record("Expected expired Claude Keychain credentials to be unavailable")
-            return
-        }
-        #expect(message.contains("Keychain authorization is required"))
+        #expect(!store.claudeKeychainEnabled)
+        #expect(!store.claudeKeychainAuthorized)
+        #expect(store.claudeKeychainMessage?.contains("expired") == true)
+        #expect(store.records.first?.state.problem?.kind == .keychain)
     }
 
     @Test
     func unauthorizedClaudeKeychainCredentialsReenableExplicitAuthorization() async throws {
-        let home = try makeHome()
+        let home = try makeClaudeHome()
         defer { try? FileManager.default.removeItem(at: home) }
-        let suiteName = "SideBarAITests.ClaudeKeychainUnauthorized.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            Issue.record("Expected test defaults suite")
-            return
-        }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
-
-        let keychainData = Data("{\"claudeAiOauth\":{\"accessToken\":\"fixture-token\"}}".utf8)
-        let recorder = KeychainReaderRecorder(data: keychainData)
-        let adapter = ClaudeUsageAdapter(
-            http: UsageHTTPClient(session: fixtureSession(
-                ["/api/oauth/usage": "{}"],
-                statusCodes: ["/api/oauth/usage": 401]
-            )),
-            credentials: LocalCredentialReader(homeDirectoryURL: home),
-            defaults: defaults,
-            keychainReader: { allowInteraction in
-                recorder.values.append(allowInteraction)
-                return recorder.data
-            }
-        )
+        let (settings, suite) = try makeSettings()
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let recorder = KeychainReaderRecorder(data: Self.keychainLogin)
         let store = UsageStore(
-            adapters: [adapter],
-            defaults: defaults,
-            refreshInterval: .seconds(60 * 60)
+            adapters: [keychainAdapter(
+                home: home,
+                defaults: settings.defaults,
+                recorder: recorder,
+                session: fixtureSession([Self.usagePath: "{}"], statusCodes: [Self.usagePath: 401])
+            )],
+            settings: settings
         )
         defer { store.shutdown() }
         await waitForRefresh(store)
 
         store.authorizeClaudeKeychain()
         await waitForRefresh(store)
-
         #expect(recorder.values == [true])
-        #expect(store.claudeKeychainAccessEnabled)
-        #expect(!store.claudeKeychainAuthorizedForRun)
-        #expect(store.keychainAuthorizationMessage?.contains("Choose Use Keychain") == true)
-        guard case let .unavailable(message) = store.record(for: .claude)?.state else {
-            Issue.record("Expected unauthorized Claude Keychain credentials to be unavailable")
-            return
-        }
-        #expect(message.contains("HTTP 401"))
-    }
-
-    @Test
-    func claudeAdapterMapsOAuthUsageWindows() async throws {
-        let home = try makeHome()
-        defer { try? FileManager.default.removeItem(at: home) }
-        try write(
-            "{\"claudeAiOauth\":{\"accessToken\":\"fixture-token\"}}",
-            to: home.appendingPathComponent(".claude/.credentials.json")
-        )
-
-        let session = fixtureSession([
-            "/api/oauth/usage": """
-            {"five_hour":{"utilization":73,"resets_at":"2030-01-01T00:00:00Z"},"seven_day":{"utilization":7,"resets_at":"2030-01-07T00:00:00Z"}}
-            """
-        ])
-        let adapter = ClaudeUsageAdapter(
-            http: UsageHTTPClient(session: session),
-            credentials: LocalCredentialReader(homeDirectoryURL: home)
-        )
-        #expect(adapter.isActive)
-        let state = await adapter.fetch()
-
-        guard case let .usage(snapshot) = state else {
-            Issue.record("Expected Claude usage snapshot, got \(state)")
-            return
-        }
-        #expect(snapshot.windows.count == 2)
-        #expect(snapshot.windows.first?.percentUsed == 73)
-        #expect(snapshot.windows.first?.label == "5-hour session")
+        #expect(store.claudeKeychainEnabled)
+        #expect(!store.claudeKeychainAuthorized)
+        #expect(store.claudeKeychainMessage?.contains("Choose Use Keychain") == true)
+        #expect(store.records.first?.state.problem?.kind == .signIn)
     }
 
     @Test
     func claudeAdapterDoesNotResendRejectedToken() async throws {
-        let home = try makeHome()
+        let home = try makeClaudeHome(credentials: #"{"claudeAiOauth":{"accessToken":"revoked-token"}}"#)
         defer { try? FileManager.default.removeItem(at: home) }
-        let credentialsURL = home.appendingPathComponent(".claude/.credentials.json")
-        try write("{\"claudeAiOauth\":{\"accessToken\":\"revoked-token\"}}", to: credentialsURL)
-
-        let session = fixtureSession(
-            ["/api/oauth/usage": "{}"],
-            statusCodes: ["/api/oauth/usage": 401]
-        )
+        let session = fixtureSession([Self.usagePath: "{}"], statusCodes: [Self.usagePath: 401])
         let adapter = ClaudeUsageAdapter(
             http: UsageHTTPClient(session: session),
             credentials: LocalCredentialReader(homeDirectoryURL: home)
         )
         _ = await adapter.fetch()
-        guard case .unavailable = await adapter.fetch() else {
-            Issue.record("Expected rejected Claude token to stay unavailable")
-            return
-        }
+        #expect(await adapter.fetch().problem?.kind == .signIn)
         #expect(FixtureURLProtocol.authorizationHeaders(of: session) == ["Bearer revoked-token"])
 
-        try write("{\"claudeAiOauth\":{\"accessToken\":\"rotated-token\"}}", to: credentialsURL)
+        try write(
+            #"{"claudeAiOauth":{"accessToken":"rotated-token"}}"#,
+            to: home.appendingPathComponent(".claude/.credentials.json")
+        )
         _ = await adapter.fetch()
         #expect(FixtureURLProtocol.authorizationHeaders(of: session) == ["Bearer revoked-token", "Bearer rotated-token"])
+    }
+
+    @Test
+    func modelLimitsComeFromRowsAndTopLevelLimitsWin() async throws {
+        let snapshot = try #require(try await directReading("""
+        {"five_hour":{"utilization":12.0,"resets_at":"2030-01-01T00:00:00.123+00:00"},"seven_day":null,
+         "seven_day_opus":{"utilization":19},"seven_day_sonnet":null,
+         "limits":[null,"malformed",{"kind":"session","percent":99},{"kind":"weekly_all","percent":3,"is_active":false},
+          {"kind":"weekly_scoped","percent":4,"resets_at":"2030-01-07T00:00:00Z","scope":{"model":{"display_name":"Fable"}}},
+          {"kind":"weekly_scoped","percent":5,"scope":{"model":{"display_name":"Big Model 2.0"}}},
+          {"kind":"weekly_scoped","percent":88,"scope":{"model":{"display_name":"Opus"}}},
+          {"kind":"weekly_scoped","percent":6,"scope":null},{"kind":"unknown","percent":7}]}
+        """))
+
+        #expect(snapshot.windows.map(\.id) == [
+            "anthropic:5h", "anthropic:7d", "anthropic:7d:opus", "anthropic:7d:fable", "anthropic:7d:big-model-2-0"
+        ])
+        #expect(snapshot.windows.map(\.label) == [
+            "5-hour", "Weekly", "Weekly · Opus", "Weekly · Fable", "Weekly · Big Model 2.0"
+        ])
+        #expect(snapshot.windows.map(\.percentUsed) == [12, 3, 19, 4, 5])
+        #expect(snapshot.windows.map(\.periodSeconds) == [18_000, 604_800, 604_800, 604_800, 604_800])
+        #expect(snapshot.windows[3].resetDate == UsageDateParser.iso8601("2030-01-07T00:00:00Z"))
+        #expect(snapshot.sourceLabel == "Claude Code")
+    }
+
+    @Test
+    func extraUsageIsShownInDollars() async throws {
+        let snapshot = try #require(try await directReading(
+            #"{"five_hour":{"utilization":1},"extra_usage":{"is_enabled":true,"monthly_limit":5000,"used_credits":1240,"decimal_places":2,"currency":"USD"}}"#
+        ))
+        let extra = try #require(snapshot.windows.last)
+        #expect(extra.id == "anthropic:extra")
+        #expect(extra.label == "Extra usage")
+        #expect(extra.unit == .currency)
+        #expect(extra.used == 12.4)
+        #expect(extra.limit == 50)
+    }
+
+    @Test(arguments: [
+        #"{"is_enabled":false,"monthly_limit":5000,"used_credits":1240,"currency":"USD"}"#,
+        #"{"is_enabled":true,"monthly_limit":null,"used_credits":1240,"currency":"USD"}"#,
+        #"{"is_enabled":true,"monthly_limit":0,"used_credits":1240,"currency":"USD"}"#,
+        #"{"is_enabled":true,"monthly_limit":5000,"used_credits":1240,"currency":"EUR"}"#
+    ])
+    func extraUsageWithoutAUsableLimitIsLeftOut(extra: String) async throws {
+        let snapshot = try #require(try await directReading(#"{"five_hour":{"utilization":1},"extra_usage":\#(extra)}"#))
+        #expect(snapshot.windows.map(\.id) == ["anthropic:5h"])
+    }
+
+    @Test(arguments: [
+        ("claude_max", "default_claude_max_5x", "Max 5x"),
+        ("claude_max", "default_claude_max_20x", "Max 20x"),
+        ("claude_pro", "default_claude_ai", "Pro"),
+        ("claude_team", "default_claude_max_5x", "Team 5x"),
+        ("claude_enterprise", "", "Enterprise"),
+        ("something_new", "default_claude_max_5x", "Max 5x"),
+        ("something_new", "default_claude_ai", nil)
+    ] as [(String, String, String?)])
+    func planLabelComesFromTheLoginFile(type: String, tier: String, expected: String?) throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        try write(
+            #"{"oauthAccount":{"accountUuid":"claude-one","organizationType":"\#(type)","organizationRateLimitTier":"\#(tier)"}}"#,
+            to: home.appendingPathComponent(".claude.json")
+        )
+        let adapter = ClaudeUsageAdapter(credentials: LocalCredentialReader(homeDirectoryURL: home))
+        #expect(adapter.login() == ClaudeLogin(
+            accountID: "claude-one", organizationID: nil, email: nil, planLabel: expected
+        ))
+        #expect(adapter.planLabel == expected)
+    }
+
+    @Test
+    func loginFileIsReadAgainOnlyAfterAChange() throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let file = home.appendingPathComponent(".claude-personal/.claude.json")
+        func save(email: String, modified: Date) throws {
+            try write(#"{"oauthAccount":{"accountUuid":"claude-one","emailAddress":"\#(email)"}}"#, to: file)
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: file.path)
+        }
+        try save(email: "one@example.com", modified: Self.now)
+        let adapter = ClaudeUsageAdapter(
+            credentials: LocalCredentialReader(homeDirectoryURL: home),
+            configDirectory: ".claude-personal"
+        )
+        #expect(adapter.accountLabel == "personal")
+        #expect(adapter.login()?.email == "one@example.com")
+        #expect(adapter.accountLabel == "one@example.com")
+
+        // Same size and time: the cached login stays.
+        try save(email: "two@example.com", modified: Self.now)
+        #expect(adapter.login()?.email == "one@example.com")
+        try save(email: "two@example.com", modified: Self.now.addingTimeInterval(1))
+        #expect(adapter.login()?.email == "two@example.com")
+
+        try FileManager.default.removeItem(at: file)
+        #expect(adapter.login() == nil)
+        #expect(adapter.accountLabel == "personal")
+    }
+
+    @Test
+    func ompReadingOfTheSameAccountNeedsNoRequest() async throws {
+        let home = try makeSignedInHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let session = fixtureSession([Self.usagePath: Self.usage])
+        let adapter = ompAdapter(home: home, session: session, output: ompReport(ageInMinutes: 5))
+        #expect(adapter.localOwners == ["claude:.claude"])
+
+        let snapshot = try #require(await adapter.fetch().snapshot)
+        #expect(snapshot.sourceLabel == "OMP")
+        #expect(snapshot.windows.first?.percentUsed == 8)
+        #expect(snapshot.planLabel == "Max 5x")
+        #expect(FixtureURLProtocol.authorizationHeaders(of: session).isEmpty)
+        #expect(adapter.localOwners.isSuperset(of: ["claude:.claude", "cred:anthropic:9"]))
+    }
+
+    @Test(arguments: [
+        ompReport(ageInMinutes: 5, organization: "other-org"),
+        ompReport(ageInMinutes: 16),
+        "not json"
+    ])
+    func otherStaleOrFailedOMPReadingsFallBackToTheDirectRequest(output: String) async throws {
+        let home = try makeSignedInHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let session = fixtureSession([Self.usagePath: Self.usage])
+
+        let snapshot = try #require(await ompAdapter(home: home, session: session, output: output).fetch().snapshot)
+        #expect(snapshot.sourceLabel == "Claude Code")
+        #expect(snapshot.windows.first?.percentUsed == 42)
+        #expect(snapshot.accountLabel == "owner@example.com")
+        #expect(snapshot.planLabel == "Max 5x")
+        #expect(FixtureURLProtocol.authorizationHeaders(of: session) == ["Bearer fixture-token"])
+    }
+
+    @Test(arguments: [("", 120.0), ("5", 120.0), ("600", 600.0), ("86400", 3_600.0)])
+    func rateLimitStopsRequestsUntilTheWaitIsOver(retryAfter: String, wait: Double) async throws {
+        let home = try makeSignedInHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (session, id) = RateLimitedURLProtocol.session(retryAfter: retryAfter)
+        let clock = OSAllocatedUnfairLock(initialState: Self.now)
+        let adapter = ClaudeUsageAdapter(
+            http: UsageHTTPClient(session: session),
+            credentials: LocalCredentialReader(homeDirectoryURL: home),
+            now: { clock.withLock { $0 } }
+        )
+
+        #expect(await adapter.fetch().problem?.kind == .temporary)
+        clock.withLock { $0 += wait - 1 }
+        #expect(await adapter.fetch().problem?.kind == .temporary)
+        #expect(RateLimitedURLProtocol.requestCount(id) == 1)
+        clock.withLock { $0 += 2 }
+        _ = await adapter.fetch()
+        #expect(RateLimitedURLProtocol.requestCount(id) == 2)
+    }
+
+    @Test
+    func retryAfterCanBeAnHTTPDate() async throws {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        let (session, _) = RateLimitedURLProtocol.session(
+            retryAfter: formatter.string(from: Date().addingTimeInterval(600))
+        )
+        do {
+            _ = try await UsageHTTPClient(session: session).getJSON(
+                URL(string: "https://api.example.com/test")!
+            ) as [String: String]
+            Issue.record("Expected HTTP 429 to fail")
+        } catch let UsageTransportError.rateLimited(retryAfter) {
+            #expect(abs((retryAfter ?? 0) - 600) < 30)
+        }
     }
 
     @Test
@@ -408,15 +397,114 @@ struct ClaudeAdapterTests {
         config.protocolClasses = [CancellingURLProtocol.self]
         let client = UsageHTTPClient(session: URLSession(configuration: config))
 
-        struct DummyResponse: Decodable {}
-
-        do {
-            _ = try await client.getJSON(URL(string: "https://api.example.com/test")!, headers: [:]) as DummyResponse
-            #expect(Bool(false), "Expected CancellationError to be thrown")
-        } catch is CancellationError {
-            #expect(Bool(true))
-        } catch {
-            #expect(Bool(false), "Expected CancellationError but caught: \\(error)")
+        await #expect(throws: CancellationError.self) {
+            _ = try await client.getJSON(URL(string: "https://api.example.com/test")!) as [String: String]
         }
     }
+
+    private static let keychainLogin = Data(#"{"claudeAiOauth":{"accessToken":"fixture-token"}}"#.utf8)
+
+    private func makeClaudeHome(credentials: String? = nil) throws -> URL {
+        let home = try makeHome()
+        let directory = home.appendingPathComponent(".claude")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if let credentials { try write(credentials, to: directory.appendingPathComponent(".credentials.json")) }
+        return home
+    }
+
+    private func makeSignedInHome() throws -> URL {
+        let home = try makeClaudeHome(credentials: #"{"claudeAiOauth":{"accessToken":"fixture-token"}}"#)
+        try write(
+            #"{"oauthAccount":{"accountUuid":"claude-one","organizationUuid":"claude-org","emailAddress":"owner@example.com","organizationType":"claude_max","organizationRateLimitTier":"default_claude_max_5x"}}"#,
+            to: home.appendingPathComponent(".claude.json")
+        )
+        return home
+    }
+
+    private func keychainAdapter(
+        home: URL,
+        defaults: UserDefaults,
+        recorder: KeychainReaderRecorder,
+        session: URLSession? = nil
+    ) -> ClaudeUsageAdapter {
+        ClaudeUsageAdapter(
+            http: UsageHTTPClient(session: session ?? fixtureSession([Self.usagePath: Self.usage])),
+            credentials: LocalCredentialReader(homeDirectoryURL: home),
+            defaults: defaults,
+            keychainReader: { allowInteraction in
+                recorder.values.append(allowInteraction)
+                return recorder.data
+            }
+        )
+    }
+
+    private func ompAdapter(home: URL, session: URLSession, output: String) -> ClaudeUsageAdapter {
+        let now = Self.now
+        return ClaudeUsageAdapter(
+            http: UsageHTTPClient(session: session),
+            credentials: LocalCredentialReader(homeDirectoryURL: home),
+            omp: OMPUsageSource(runner: StubUsageCommandRunner(data: Data(output.utf8))),
+            now: { now }
+        )
+    }
+
+    private func directReading(_ response: String) async throws -> UsageSnapshot? {
+        let home = try makeSignedInHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        return await ClaudeUsageAdapter(
+            http: UsageHTTPClient(session: fixtureSession([Self.usagePath: response])),
+            credentials: LocalCredentialReader(homeDirectoryURL: home)
+        ).fetch().snapshot
+    }
+}
+
+/// Ages count back from `ClaudeAdapterTests.now`.
+private func ompReport(ageInMinutes: Int, organization: String = "claude-org") -> String {
+    """
+    {"reports":[{"provider":"anthropic","fetchedAt":\(1_800_000_000_000 - ageInMinutes * 60_000),
+      "limits":[{"id":"anthropic:5h","window":{"id":"5h","durationMs":18000000},"amount":{"used":8,"limit":100,"unit":"percent"}}],
+      "metadata":{"accountId":"claude-one","orgId":"\(organization)","credentialId":9}}]}
+    """
+}
+
+/// Answers every request with HTTP 429 and counts them per session.
+private final class RateLimitedURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let idHeader = "X-Fixture-ID"
+    private static let retryHeader = "X-Fixture-Retry-After"
+    private static let counts = OSAllocatedUnfairLock(initialState: [String: Int]())
+
+    static func session(retryAfter: String) -> (session: URLSession, id: String) {
+        let id = UUID().uuidString
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpAdditionalHeaders = [idHeader: id, retryHeader: retryAfter]
+        configuration.protocolClasses = [RateLimitedURLProtocol.self]
+        return (URLSession(configuration: configuration), id)
+    }
+
+    static func requestCount(_ id: String) -> Int {
+        counts.withLock { $0[id, default: 0] }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let id = request.value(forHTTPHeaderField: Self.idHeader) ?? ""
+        Self.counts.withLock { $0[id, default: 0] += 1 }
+        let retryAfter = request.value(forHTTPHeaderField: Self.retryHeader) ?? ""
+        guard let url = request.url, let response = HTTPURLResponse(
+            url: url,
+            statusCode: 429,
+            httpVersion: "HTTP/1.1",
+            headerFields: retryAfter.isEmpty ? [:] : ["Retry-After": retryAfter]
+        ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

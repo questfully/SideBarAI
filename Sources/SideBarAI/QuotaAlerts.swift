@@ -6,17 +6,30 @@ struct QuotaAlert: Equatable, Sendable {
     let identifier: String
     let title: String
     let body: String
-    let threshold: Int
+    /// The highest threshold passed; nil for forecasts and resets.
+    let threshold: Int?
+}
+
+struct AlertRules: Equatable, Sendable {
+    var thresholds: Set<Int> = [75, 90, 100]
+    /// May run out before it resets.
+    var onForecast = true
+    /// A nearly used-up quota is full again, or a saved reset is about to expire.
+    var onReset = true
 }
 
 @MainActor
 protocol QuotaAlertDelivering: AnyObject {
+    /// Called when the user clicks a delivered alert.
+    var onOpen: (() -> Void)? { get set }
     func requestAuthorization() async -> Bool
     func deliver(_ alert: QuotaAlert) async -> Bool
 }
 
 @MainActor
 final class UnavailableQuotaAlertDelivery: QuotaAlertDelivering {
+    var onOpen: (() -> Void)?
+
     func requestAuthorization() async -> Bool {
         false
     }
@@ -38,7 +51,13 @@ enum DefaultQuotaAlertDelivery {
 
 @MainActor
 final class UserNotificationQuotaAlertDelivery: NSObject, QuotaAlertDelivering, UNUserNotificationCenterDelegate {
+    var onOpen: (() -> Void)? {
+        didSet { toast?.onOpen = onOpen }
+    }
+
     private let center: UNUserNotificationCenter
+    /// Set once macOS refuses notifications from this build, as it does for locally signed ones.
+    private var toast: QuotaAlertToastDelivery?
 
     init(center: UNUserNotificationCenter) {
         self.center = center
@@ -48,13 +67,22 @@ final class UserNotificationQuotaAlertDelivery: NSObject, QuotaAlertDelivering, 
 
     func requestAuthorization() async -> Bool {
         do {
-            return try await center.requestAuthorization(options: [.alert, .sound])
+            let granted = try await center.requestAuthorization(options: [.alert, .sound])
+            toast = nil
+            return granted
         } catch {
-            return false
+            if toast == nil {
+                let toast = QuotaAlertToastDelivery()
+                toast.onOpen = onOpen
+                self.toast = toast
+            }
+            return true
         }
     }
 
     func deliver(_ alert: QuotaAlert) async -> Bool {
+        if let toast { return await toast.deliver(alert) }
+
         let content = UNMutableNotificationContent()
         content.title = alert.title
         content.body = alert.body
@@ -69,7 +97,9 @@ final class UserNotificationQuotaAlertDelivery: NSObject, QuotaAlertDelivering, 
             try await center.add(request)
             return true
         } catch {
-            return false
+            // Permission is asked for once, so after a relaunch this is where a refused build shows up.
+            guard await requestAuthorization(), let toast else { return false }
+            return await toast.deliver(alert)
         }
     }
 
@@ -79,38 +109,55 @@ final class UserNotificationQuotaAlertDelivery: NSObject, QuotaAlertDelivering, 
     ) async -> UNNotificationPresentationOptions {
         [.banner, .sound]
     }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse
+    ) async {
+        await open()
+    }
+
+    private func open() {
+        onOpen?()
+    }
 }
 
 @MainActor
 final class QuotaAlertToastDelivery: QuotaAlertDelivering {
+    var onOpen: (() -> Void)?
+
     private let panel: NSPanel
+    private let toastView: ToastView
     private let titleLabel: NSTextField
     private let bodyLabel: NSTextField
     private var dismissalTask: Task<Void, Never>?
 
     init() {
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 340, height: 92),
+            contentRect: NSRect(x: 0, y: 0, width: 340, height: 104),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        let background = NSVisualEffectView()
+        let background = ToastView()
         background.material = .hudWindow
         background.state = .active
         background.wantsLayer = true
         background.layer?.cornerRadius = 14
         background.layer?.masksToBounds = true
+        background.setAccessibilityElement(true)
+        background.setAccessibilityRole(.button)
 
         let titleLabel = NSTextField(labelWithString: "")
         titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
         titleLabel.textColor = .labelColor
+        titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let bodyLabel = NSTextField(wrappingLabelWithString: "")
         bodyLabel.font = .systemFont(ofSize: 12)
         bodyLabel.textColor = .secondaryLabelColor
-        bodyLabel.maximumNumberOfLines = 2
+        bodyLabel.maximumNumberOfLines = 3
         bodyLabel.translatesAutoresizingMaskIntoConstraints = false
 
         background.addSubview(titleLabel)
@@ -131,11 +178,16 @@ final class QuotaAlertToastDelivery: QuotaAlertDelivering {
         panel.hasShadow = true
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.ignoresMouseEvents = true
 
         self.panel = panel
+        self.toastView = background
         self.titleLabel = titleLabel
         self.bodyLabel = bodyLabel
+
+        background.onClick = { [weak self] in
+            self?.dismissalTask?.cancel()
+            self?.onOpen?()
+        }
     }
 
     func requestAuthorization() async -> Bool {
@@ -143,9 +195,13 @@ final class QuotaAlertToastDelivery: QuotaAlertDelivering {
     }
 
     func deliver(_ alert: QuotaAlert) async -> Bool {
-        dismissalTask?.cancel()
+        // One panel shows every alert, so the next one waits its turn.
+        while let dismissalTask { await dismissalTask.value }
+        guard !Task.isCancelled else { return false }
+
         titleLabel.stringValue = alert.title
         bodyLabel.stringValue = alert.body
+        toastView.setAccessibilityLabel("\(alert.title). \(alert.body)")
 
         if let screen = NSScreen.main ?? NSScreen.screens.first {
             let visibleFrame = screen.visibleFrame
@@ -158,118 +214,98 @@ final class QuotaAlertToastDelivery: QuotaAlertDelivering {
         panel.orderFrontRegardless()
 
         dismissalTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(for: .seconds(6))
-            } catch {
-                return
-            }
+            // A click cancels the wait and hides the panel at once.
+            try? await Task.sleep(for: .seconds(6))
             self?.panel.orderOut(nil)
+            self?.dismissalTask = nil
         }
         return true
     }
 }
 
-enum QuotaSummary {
-    static func highestPercentage(in records: [ProviderRecord]) -> Int? {
-        records
-            .compactMap(\.state.snapshot)
-            .flatMap(\.windows)
-            .compactMap(\.percentUsed)
-            .filter(\.isFinite)
-            .max()
-            .map { Int($0.rounded()) }
+/// The whole toast is one button. Its panel never becomes key, so it has to take the first click.
+private final class ToastView: NSVisualEffectView {
+    var onClick: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    override func mouseDown(with event: NSEvent) {}
+
+    override func mouseUp(with event: NSEvent) {
+        onClick?()
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick?()
+        return true
     }
 }
 
 struct QuotaAlertEvaluator {
-    static let thresholds = [75, 90, 100]
-
     private static let defaultsKey = "SideBarAI.quotaAlertState"
     private static let retentionInterval: TimeInterval = 45 * 24 * 60 * 60
-    private static let maximumStoredCycles = 256
+    private static let separator = "\u{1F}"
 
     private let defaults: UserDefaults
     private var state: PersistedState
     private var pendingDeliveries: [String: PendingDelivery] = [:]
-    private var activeCycleIDs: Set<String> = []
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
-        if let data = defaults.data(forKey: Self.defaultsKey),
-           let state = try? JSONDecoder().decode(PersistedState.self, from: data) {
-            self.state = state
-        } else {
-            self.state = PersistedState()
-        }
+        state = defaults.data(forKey: Self.defaultsKey).flatMap(Self.decodeState) ?? PersistedState()
     }
 
     mutating func alerts(
         for records: [ProviderRecord],
+        rules: AlertRules,
         now: Date = Date()
     ) -> [QuotaAlert] {
         let previousState = state
+        let accountCounts = Dictionary(records.map { ($0.provider, 1) }, uniquingKeysWith: +)
         var alerts: [QuotaAlert] = []
-        var activeCycleIDs: Set<String> = []
+        var activeKeys: Set<String> = []
 
-        for record in records {
-            guard case let .usage(snapshot) = record.state else { continue }
+        for record in records where record.staleReason == nil {
+            guard let snapshot = record.state.snapshot else { continue }
+            let account = accountCounts[record.provider, default: 0] > 1 ? record.displayAccountLabel : nil
 
             for window in snapshot.windows {
-                guard let percentUsed = window.percentUsed,
-                      percentUsed.isFinite else {
-                    continue
-                }
+                guard let percent = window.percentUsed else { continue }
+                let key = Self.windowKey(record: record, window: window)
+                activeKeys.insert(key)
 
-                let cycleID = Self.cycleID(
-                    provider: record.provider,
-                    recordID: record.recordID,
-                    window: window
-                )
-                let crossedThresholds = Self.thresholds.filter {
-                    percentUsed >= Double($0)
+                let event = updateCycle(key: key, window: window, percent: percent, rules: rules, now: now)
+                guard let event else { continue }
+                let text = Self.text(for: event, provider: record.provider, window: window, percent: percent, now: now)
+                if let alert = enqueue(event, key: key, resetDate: window.resetDate, account: account, text: text) {
+                    alerts.append(alert)
                 }
-                if !crossedThresholds.isEmpty {
-                    activeCycleIDs.insert(cycleID)
-                }
+            }
 
-                var cycle = state.cycles[cycleID] ?? StoredCycle()
-                let previousThresholds = cycle.thresholds
-                cycle.thresholds = cycle.thresholds.filter {
-                    percentUsed >= Double($0)
-                }
-
-                if let threshold = crossedThresholds.last(where: {
-                    !cycle.thresholds.contains($0)
-                }) {
-                    let alert = Self.makeAlert(
-                        cycleID: cycleID,
-                        record: record,
-                        window: window,
-                        percentUsed: percentUsed,
-                        threshold: threshold
-                    )
-                    if pendingDeliveries[alert.identifier] == nil {
-                        pendingDeliveries[alert.identifier] = PendingDelivery(
-                            cycleID: cycleID,
-                            thresholds: Set(crossedThresholds)
-                        )
-                        alerts.append(alert)
-                    }
-                }
-
-                if cycle.thresholds.isEmpty {
-                    state.cycles.removeValue(forKey: cycleID)
-                } else {
-                    if cycle.thresholds != previousThresholds {
-                        cycle.updatedAt = now
-                    }
-                    state.cycles[cycleID] = cycle
+            if rules.onReset, let saved = snapshot.savedResets, let expiresAt = saved.expiresAt {
+                let key = [record.provider.rawValue, record.recordID].joined(separator: Self.separator)
+                let timeLeft = expiresAt.timeIntervalSince(now)
+                let isAnnounced = state.savedResets[key].map { Self.isSameMoment($0, expiresAt) } ?? false
+                if timeLeft > 0, timeLeft <= 24 * 60 * 60, !isAnnounced,
+                   let alert = enqueue(
+                       .savedResetExpiry(expiresAt),
+                       key: key,
+                       resetDate: nil,
+                       account: account,
+                       text: Self.text(for: saved, expiresAt: expiresAt, provider: record.provider, now: now)
+                   ) {
+                    alerts.append(alert)
                 }
             }
         }
 
-        self.activeCycleIDs = activeCycleIDs
-        pruneState(relativeTo: now, preserving: activeCycleIDs)
+        let cutoff = now.addingTimeInterval(-Self.retentionInterval)
+        state.windows = state.windows.filter { activeKeys.contains($0.key) || $0.value.updatedAt >= cutoff }
+        state.savedResets = state.savedResets.filter { $0.value > cutoff }
         if state != previousState {
             persistState()
         }
@@ -284,11 +320,26 @@ struct QuotaAlertEvaluator {
             return
         }
 
-        var cycle = state.cycles[pending.cycleID] ?? StoredCycle()
-        cycle.thresholds.formUnion(pending.thresholds)
+        if case let .savedResetExpiry(expiresAt) = pending.event {
+            state.savedResets[pending.key] = expiresAt
+            persistState()
+            return
+        }
+
+        var cycle = StoredCycle(resetDate: pending.resetDate)
+        if let stored = state.windows[pending.key], stored.covers(pending.resetDate) {
+            cycle = stored
+        }
+        switch pending.event {
+        case let .thresholds(crossed):
+            cycle.thresholds.formUnion(crossed)
+        case .forecast:
+            cycle.forecastSent = true
+        case .reset, .savedResetExpiry:
+            cycle.wasNearlyUsedUp = false
+        }
         cycle.updatedAt = now
-        state.cycles[pending.cycleID] = cycle
-        pruneState(relativeTo: now, preserving: activeCycleIDs)
+        state.windows[pending.key] = cycle.isBlank ? nil : cycle
         persistState()
     }
 
@@ -300,30 +351,81 @@ struct QuotaAlertEvaluator {
         pendingDeliveries.removeAll()
     }
 
-    private mutating func pruneState(
-        relativeTo now: Date,
-        preserving activeCycleIDs: Set<String>
-    ) {
-        let cutoff = now.addingTimeInterval(-Self.retentionInterval)
-        state.cycles = state.cycles.filter {
-            activeCycleIDs.contains($0.key) || $0.value.updatedAt >= cutoff
+    /// Brings the stored cycle up to date with a new reading and returns what is worth an alert, if anything.
+    private mutating func updateCycle(
+        key: String,
+        window: UsageWindow,
+        percent: Double,
+        rules: AlertRules,
+        now: Date
+    ) -> Event? {
+        let stored = state.windows[key]
+        var cycle = StoredCycle(resetDate: window.resetDate)
+        if let stored {
+            if stored.covers(window.resetDate) {
+                cycle = stored
+                cycle.resetDate = stored.resetDate ?? window.resetDate
+            } else {
+                cycle.wasNearlyUsedUp = stored.wasNearlyUsedUp
+            }
         }
 
-        guard state.cycles.count > Self.maximumStoredCycles else { return }
+        cycle.thresholds = cycle.thresholds.filter { percent >= Double($0) }
+        if percent >= 90 {
+            cycle.wasNearlyUsedUp = true
+        } else if percent < 50, !rules.onReset {
+            cycle.wasNearlyUsedUp = false
+        }
 
-        let activeCycles = state.cycles.filter { activeCycleIDs.contains($0.key) }
-        let inactiveCycles = state.cycles
-            .filter { !activeCycleIDs.contains($0.key) }
-            .sorted { lhs, rhs in
-                if lhs.value.updatedAt != rhs.value.updatedAt {
-                    return lhs.value.updatedAt > rhs.value.updatedAt
-                }
-                return lhs.key < rhs.key
-            }
-        let availableSlots = max(0, Self.maximumStoredCycles - activeCycles.count)
-        let cyclesToKeep = Array(activeCycles) + Array(inactiveCycles.prefix(availableSlots))
-        state.cycles = Dictionary(
-            uniqueKeysWithValues: cyclesToKeep.map { ($0.key, $0.value) }
+        if cycle != stored {
+            cycle.updatedAt = now
+            state.windows[key] = cycle.isBlank ? nil : cycle
+        }
+
+        let crossed = rules.thresholds.filter { percent >= Double($0) }
+        if let highest = crossed.max(), !cycle.thresholds.contains(where: { $0 >= highest }) {
+            return .thresholds(crossed)
+        }
+        if rules.onForecast, !cycle.forecastSent, percent >= 50,
+           let runsOutAt = UsagePace(window, now: now)?.runsOutAt,
+           let resetDate = window.resetDate,
+           let period = window.periodSeconds,
+           resetDate.timeIntervalSince(runsOutAt) >= period / 10 {
+            return .forecast(runsOutAt)
+        }
+        return percent < 50 && cycle.wasNearlyUsedUp ? .reset : nil
+    }
+
+    /// nil while the same alert is still being delivered.
+    private mutating func enqueue(
+        _ event: Event,
+        key: String,
+        resetDate: Date?,
+        account: String?,
+        text: (title: String, body: String)
+    ) -> QuotaAlert? {
+        let kind: String
+        var threshold: Int?
+        switch event {
+        case let .thresholds(crossed):
+            threshold = crossed.max()
+            kind = threshold.map(String.init) ?? "threshold"
+        case .forecast:
+            kind = "forecast"
+        case .reset:
+            kind = "reset"
+        case .savedResetExpiry:
+            kind = "savedReset"
+        }
+
+        let identifier = "SideBarAI.quota.\(Data(key.utf8).base64EncodedString()).\(kind)"
+        guard pendingDeliveries[identifier] == nil else { return nil }
+        pendingDeliveries[identifier] = PendingDelivery(key: key, resetDate: resetDate, event: event)
+        return QuotaAlert(
+            identifier: identifier,
+            title: text.title,
+            body: account.map { "\($0): \(text.body)" } ?? text.body,
+            threshold: threshold
         )
     }
 
@@ -332,59 +434,149 @@ struct QuotaAlertEvaluator {
         defaults.set(data, forKey: Self.defaultsKey)
     }
 
-    private static func cycleID(
-        provider: Provider,
-        recordID: String,
-        window: UsageWindow
-    ) -> String {
-        let periodComponent = window.periodSeconds.map { String($0) } ?? "none"
-        let resetComponent: String
-        if let resetDate = window.resetDate,
-           let seconds = Int64(exactly: resetDate.timeIntervalSince1970.rounded()) {
-            resetComponent = String(seconds)
-        } else if window.resetDate == nil {
-            resetComponent = "none"
-        } else {
-            resetComponent = "invalid"
-        }
-        let rawValue = [
-            provider.rawValue,
-            recordID,
+    private static func windowKey(record: ProviderRecord, window: UsageWindow) -> String {
+        [
+            record.provider.rawValue,
+            record.recordID,
             window.id,
             window.unit.rawValue,
-            periodComponent,
-            resetComponent
-        ].joined(separator: "\u{1F}")
-        return Data(rawValue.utf8).base64EncodedString()
+            window.periodSeconds.map { String($0) } ?? "none"
+        ].joined(separator: separator)
     }
 
-    private static func makeAlert(
-        cycleID: String,
-        record: ProviderRecord,
+    private static func text(
+        for event: Event,
+        provider: Provider,
         window: UsageWindow,
-        percentUsed: Double,
-        threshold: Int
-    ) -> QuotaAlert {
-        let roundedPercentage = Int(percentUsed.rounded())
-        return QuotaAlert(
-            identifier: "SideBarAI.quota.\(cycleID).\(threshold)",
-            title: "\(record.provider.displayName) quota warning",
-            body: "\(window.label) usage reached \(roundedPercentage)%.",
-            threshold: threshold
+        percent: Double,
+        now: Date
+    ) -> (title: String, body: String) {
+        let name = "\(provider.displayName) \(limitName(window))"
+        // 99.6% must not read as used up.
+        let used = percent >= 100 ? 100 : min(99, Int(percent.rounded()))
+        let resets = resetSentence(window.resetDate, now: now)
+
+        switch event {
+        case .forecast(let runsOutAt):
+            let moment = UsageDuration.moment(runsOutAt, now: now, exact: true)
+            let early = window.resetDate.map {
+                ", \(UsageDuration.label(seconds: $0.timeIntervalSince(runsOutAt))) before it resets"
+            } ?? ""
+            return ("\(name) may run out early", "At this pace it runs out \(moment)\(early).")
+        case .reset:
+            return ("\(name) has reset", "\(used)% used. \(resets)")
+        case .thresholds, .savedResetExpiry:
+            return (used == 100 ? "\(name) reached" : "\(name): \(used)% used", resets)
+        }
+    }
+
+    private static func text(
+        for saved: SavedResets,
+        expiresAt: Date,
+        provider: Provider,
+        now: Date
+    ) -> (title: String, body: String) {
+        let subject = saved.count == 1 ? "1 saved reset" : "The first of \(saved.count) saved resets"
+        let moment = UsageDuration.moment(expiresAt, now: now, exact: true)
+        return (
+            "\(provider.displayName) limit reset expires soon",
+            "\(subject) expires \(moment). Use it before then or it is lost."
         )
     }
 
+    private static func resetSentence(_ resetDate: Date?, now: Date) -> String {
+        guard let resetDate else { return "No reset time reported." }
+        let seconds = resetDate.timeIntervalSince(now)
+        guard seconds > 0 else { return "It should reset any moment." }
+        let moment = UsageDuration.moment(resetDate, now: now, exact: true)
+        return "Resets \(moment), in \(UsageDuration.label(seconds: seconds))."
+    }
+
+    /// "weekly limit", "5-hour limit", "weekly Fable limit": lower case except for model names, period first.
+    private static func limitName(_ window: UsageWindow) -> String {
+        var parts = window.label.components(separatedBy: " · ")
+        if parts.count > 1, parts.last == UsageWindow.periodLabel(seconds: window.periodSeconds) {
+            parts.insert(parts.removeLast(), at: 0)
+        }
+        let plainWords: Set = ["Daily", "Weekly", "Monthly", "Extra usage"]
+        return (parts.map { plainWords.contains($0) ? $0.lowercased() : $0 } + ["limit"]).joined(separator: " ")
+    }
+
+    /// Providers report the same reset a few seconds apart from one check to the next.
+    private static func isSameMoment(_ lhs: Date, _ rhs: Date) -> Bool {
+        abs(lhs.timeIntervalSince(rhs)) <= 60
+    }
+
+    private static func decodeState(_ data: Data) -> PersistedState? {
+        let decoder = JSONDecoder()
+        if let state = try? decoder.decode(PersistedState.self, from: data) { return state }
+        guard let legacy = try? decoder.decode(LegacyState.self, from: data) else { return nil }
+
+        // 1.0 kept one entry per reset date, which was the last part of its key. The newest one counts.
+        var state = PersistedState()
+        for (encodedKey, old) in legacy.cycles.sorted(by: { $0.value.updatedAt < $1.value.updatedAt }) {
+            guard let keyData = Data(base64Encoded: encodedKey) else { continue }
+            var parts = String(decoding: keyData, as: UTF8.self).components(separatedBy: separator)
+            guard parts.count == 6 else { continue }
+            let resetDate = Double(parts.removeLast()).map { Date(timeIntervalSince1970: $0) }
+            let key = parts.joined(separator: separator)
+
+            var cycle = StoredCycle(resetDate: resetDate)
+            if let stored = state.windows[key], stored.covers(resetDate) {
+                cycle = stored
+                cycle.resetDate = stored.resetDate ?? resetDate
+            }
+            cycle.thresholds.formUnion(old.thresholds)
+            cycle.updatedAt = old.updatedAt
+            state.windows[key] = cycle
+        }
+        return state
+    }
+
+    private enum Event {
+        case thresholds(Set<Int>)
+        case forecast(Date)
+        case reset
+        case savedResetExpiry(Date)
+    }
+
     private struct PendingDelivery {
-        let cycleID: String
-        let thresholds: Set<Int>
+        let key: String
+        let resetDate: Date?
+        let event: Event
     }
 
     private struct PersistedState: Codable, Equatable {
-        var cycles: [String: StoredCycle] = [:]
+        /// The latest cycle of each window that has something to remember.
+        var windows: [String: StoredCycle] = [:]
+        /// Expiry last announced for each account.
+        var savedResets: [String: Date] = [:]
     }
 
     private struct StoredCycle: Codable, Equatable {
+        var resetDate: Date?
+        /// Thresholds already announced.
         var thresholds: Set<Int> = []
+        var forecastSent = false
+        /// Reached 90% and has not been announced as full again.
+        var wasNearlyUsedUp = false
         var updatedAt: Date = .distantPast
+
+        var isBlank: Bool { thresholds.isEmpty && !forecastSent && !wasNearlyUsedUp }
+
+        /// A window without a reset date cannot be told apart from the stored cycle; a drop in use still re-arms it.
+        func covers(_ resetDate: Date?) -> Bool {
+            guard let resetDate, let stored = self.resetDate else { return true }
+            return QuotaAlertEvaluator.isSameMoment(stored, resetDate)
+        }
+    }
+
+    private struct LegacyState: Decodable {
+        struct Cycle: Decodable {
+            let thresholds: Set<Int>
+            let updatedAt: Date
+        }
+
+        let cycles: [String: Cycle]
     }
 }

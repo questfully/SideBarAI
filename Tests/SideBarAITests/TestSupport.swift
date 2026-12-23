@@ -1,12 +1,31 @@
 import Foundation
+import Testing
 @testable import SideBarAI
+
+/// Settings on a throwaway suite; remove the suite when done. `alertsEnabled: nil` is a first launch.
+@MainActor
+func makeSettings(
+    alertsEnabled: Bool? = false,
+    seed: [String: Any] = [:]
+) throws -> (settings: AppSettings, suite: String) {
+    let suite = "SideBarAITests.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    if let alertsEnabled { defaults.set(alertsEnabled, forKey: "SideBarAI.quotaAlertsEnabled") }
+    for (key, value) in seed { defaults.set(value, forKey: key) }
+    return (AppSettings(defaults: defaults), suite)
+}
+
+@MainActor
+func waitUntil(_ condition: @MainActor () async -> Bool) async {
+    for _ in 0..<400 {
+        if await condition() { return }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+}
 
 @MainActor
 func waitForRefresh(_ store: UsageStore) async {
-    for _ in 0..<100 {
-        if !store.isRefreshing { return }
-        try? await Task.sleep(for: .milliseconds(10))
-    }
+    await waitUntil { !store.isRefreshing }
 }
 
 @MainActor
@@ -44,30 +63,25 @@ func fixtureSession(
 
 struct StubAdapter: UsageProviderAdapter {
     let provider: Provider
-    let customRecordID: String?
-    let customAccountLabel: String?
-    let customIsActive: Bool
-    let customPlanLabel: String?
+    let recordID: String
+    let accountLabel: String?
+    let planLabel: String?
+    let localOwners: Set<String>
     let state: ProviderState
-
-    var recordID: String { customRecordID ?? provider.rawValue }
-    var accountLabel: String? { customAccountLabel }
-    var isActive: Bool { customIsActive }
-    var planLabel: String? { customPlanLabel }
 
     init(
         provider: Provider,
         recordID: String? = nil,
         accountLabel: String? = nil,
-        isActive: Bool = false,
         planLabel: String? = nil,
+        localOwners: Set<String> = [],
         state: ProviderState
     ) {
         self.provider = provider
-        self.customRecordID = recordID
-        self.customAccountLabel = accountLabel
-        self.customIsActive = isActive
-        self.customPlanLabel = planLabel
+        self.recordID = recordID ?? provider.rawValue
+        self.accountLabel = accountLabel
+        self.planLabel = planLabel
+        self.localOwners = localOwners
         self.state = state
     }
 
@@ -76,25 +90,23 @@ struct StubAdapter: UsageProviderAdapter {
     }
 }
 
-actor FetchCounter {
-    private var count = 0
+/// Its answer can change between checks, and it counts them.
+actor ChangingAdapter: UsageProviderAdapter {
+    nonisolated let provider: Provider
+    private var state: ProviderState
+    private(set) var fetchCount = 0
 
-    func increment() {
-        count += 1
+    init(provider: Provider, state: ProviderState) {
+        self.provider = provider
+        self.state = state
     }
 
-    func value() -> Int {
-        count
+    func answer(_ state: ProviderState) {
+        self.state = state
     }
-}
-
-struct CountingAdapter: UsageProviderAdapter {
-    let provider: Provider
-    let counter: FetchCounter
-    let state: ProviderState
 
     func fetch() async -> ProviderState {
-        await counter.increment()
+        fetchCount += 1
         return state
     }
 }

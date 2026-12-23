@@ -1,122 +1,77 @@
 import AppKit
-import SwiftUI
-import Foundation
 import Observation
+import SwiftUI
 
 @MainActor
 final class MenuBarController: NSObject, NSMenuDelegate {
     private let store: UsageStore
     private let panelController: EdgePanelController
     private let settingsWindowController: SettingsWindowController
-    private let statusItem: NSStatusItem
-    private let menu: NSMenu
-    private let visibilityItem: NSMenuItem
-    private let expansionItem: NSMenuItem
-    private let attachItem: NSMenuItem
-    private let attachmentMenu: NSMenu
-    private var attachmentItems: [NSMenuItem]
-    private let usageSummaryItem: NSMenuItem
-    private let lastCheckedItem: NSMenuItem
-    private var accountItems: [NSMenuItem]
-    private let refreshItem: NSMenuItem
+    private let insightsWindowController: InsightsWindowController
+    private let updates: AppUpdates
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let menu = NSMenu()
+    private let dashboardItem = NSMenuItem()
+    private let visibilityItem = NSMenuItem()
+    private let attachmentMenu = NSMenu()
+    private let refreshItem = NSMenuItem()
     private let updatesItem = NSMenuItem()
+    /// Accounts and problems, with the separator below them.
+    private var rows: [NSMenuItem] = []
     private var isMenuOpen = false
-    private let relativeTime = RelativeDateTimeFormatter()
+    private var drawnMeters: [Int]?
 
     init(
-        panelController: EdgePanelController,
         store: UsageStore,
-        settingsWindowController: SettingsWindowController
+        panelController: EdgePanelController,
+        settingsWindowController: SettingsWindowController,
+        insightsWindowController: InsightsWindowController,
+        updates: AppUpdates
     ) {
         self.store = store
         self.panelController = panelController
         self.settingsWindowController = settingsWindowController
-        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        self.menu = NSMenu()
-        self.visibilityItem = NSMenuItem(title: "Show", action: nil, keyEquivalent: "")
-        self.expansionItem = NSMenuItem(title: "Expand", action: nil, keyEquivalent: "")
-        self.attachItem = NSMenuItem(title: "Attach to Edge", action: nil, keyEquivalent: "")
-        self.attachmentMenu = NSMenu()
-        self.attachmentItems = []
-        self.usageSummaryItem = NSMenuItem.sectionHeader(title: "Usage overview")
-        self.lastCheckedItem = NSMenuItem(title: "Last checked —", action: nil, keyEquivalent: "")
-        self.accountItems = []
-        self.refreshItem = NSMenuItem(
-            title: "Refresh Usage",
-            action: #selector(refreshUsage(_:)),
-            keyEquivalent: "r"
-        )
-
+        self.insightsWindowController = insightsWindowController
+        self.updates = updates
         super.init()
 
         menu.autoenablesItems = false
         menu.delegate = self
         attachmentMenu.autoenablesItems = false
-
-        usageSummaryItem.isEnabled = false
-        lastCheckedItem.isEnabled = false
-
         for edge in SidebarEdge.allCases {
-            let item = NSMenuItem(
-                title: edge.displayName,
-                action: #selector(attachToEdge(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.image = Self.symbol(edge.menuSymbolName)
+            let item = NSMenuItem()
+            configure(item, edge.displayName, symbol: edge.menuSymbolName, action: #selector(attachToEdge(_:)))
             item.representedObject = edge.rawValue
             attachmentMenu.addItem(item)
-            attachmentItems.append(item)
         }
+        let attachItem = NSMenuItem(title: "Attach To", action: nil, keyEquivalent: "")
+        attachItem.image = Self.symbol("rectangle.inset.filled")
         attachItem.submenu = attachmentMenu
 
-        visibilityItem.action = #selector(toggleVisibility(_:))
-        visibilityItem.target = self
-        expansionItem.action = #selector(toggleExpanded(_:))
-        expansionItem.target = self
-        refreshItem.target = self
-        refreshItem.image = Self.symbol("arrow.clockwise")
+        let insightsItem = NSMenuItem()
+        configure(insightsItem, "Usage Insights…", symbol: "chart.bar.xaxis", action: #selector(openInsights(_:)))
+        configure(refreshItem, "Refresh Now", symbol: "arrow.clockwise", action: #selector(refreshUsage(_:)), key: "r")
+        let settingsItem = NSMenuItem()
+        configure(settingsItem, "Settings…", symbol: "gearshape", action: #selector(openSettings(_:)), key: ",")
+        updates.configure(updatesItem)
+        updatesItem.image = Self.symbol("arrow.down.circle")
+        let quitItem = NSMenuItem()
+        configure(quitItem, "Quit SideBarAI", symbol: "power", action: #selector(quit(_:)), key: "q")
 
-        let settingsItem = NSMenuItem(
-            title: "Open Settings…",
-            action: #selector(openSettings(_:)),
-            keyEquivalent: ","
-        )
-        settingsItem.target = self
-        settingsItem.image = Self.symbol("gearshape")
-
-        let quitItem = NSMenuItem(title: "Quit", action: #selector(quit(_:)), keyEquivalent: "q")
-        quitItem.target = self
-        quitItem.image = Self.symbol("power")
-
-        menu.addItem(visibilityItem)
-        menu.addItem(expansionItem)
-        menu.addItem(attachItem)
-        menu.addItem(.separator())
-        menu.addItem(usageSummaryItem)
-        menu.addItem(lastCheckedItem)
-        menu.addItem(.separator())
-        menu.addItem(refreshItem)
-        menu.addItem(settingsItem)
-        AppUpdates.shared.configure(updatesItem)
-        menu.addItem(updatesItem)
-        menu.addItem(.separator())
-        menu.addItem(quitItem)
+        menu.items = [
+            dashboardItem, visibilityItem, attachItem, .separator(),
+            insightsItem, refreshItem, settingsItem, updatesItem, .separator(),
+            quitItem
+        ]
         statusItem.menu = menu
-
-        if let button = statusItem.button {
-            button.image = Self.statusGlyph
-            button.imagePosition = .imageOnly
-            button.toolTip = "SideBarAI"
-        }
-
-        relativeTime.unitsStyle = .abbreviated
-        observeStoreChanges()
+        statusItem.button?.font = .monospacedDigitSystemFont(
+            ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular
+        )
+        observeChanges()
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        updatesItem.isEnabled = AppUpdates.shared.canCheckForUpdates
-        updateMenuTitles(for: store.presentationRecords)
+        updateMenu()
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -128,23 +83,29 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc
+    private func openDashboard(_ sender: NSMenuItem) {
+        panelController.open(sender.representedObject as? String, withKeyboard: true)
+    }
+
+    @objc
+    private func toggleDashboard(_ sender: Any?) {
+        panelController.toggleDashboard()
+    }
+
+    @objc
     private func toggleVisibility(_ sender: Any?) {
         panelController.toggleVisibility()
     }
 
     @objc
-    private func toggleExpanded(_ sender: Any?) {
-        panelController.toggleExpanded()
+    private func attachToEdge(_ sender: NSMenuItem) {
+        guard let rawValue = sender.representedObject as? String, let edge = SidebarEdge(rawValue: rawValue) else { return }
+        panelController.attach(to: edge)
     }
 
     @objc
-    private func attachToEdge(_ sender: Any?) {
-        guard let item = sender as? NSMenuItem,
-              let rawValue = item.representedObject as? String,
-              let edge = SidebarEdge(rawValue: rawValue) else {
-            return
-        }
-        panelController.attachToEdge(edge)
+    private func openInsights(_ sender: Any?) {
+        insightsWindowController.show()
     }
 
     @objc
@@ -162,201 +123,139 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         NSApplication.shared.terminate(nil)
     }
 
-    private func updateMenuTitles(for records: [ProviderRecord]) {
-        visibilityItem.title = panelController.isVisible ? "Hide" : "Show"
-        visibilityItem.image = Self.symbol(panelController.isVisible ? "eye.slash" : "eye")
-        expansionItem.title = panelController.isExpanded ? "Collapse" : "Expand"
-        expansionItem.image = Self.symbol(
-            panelController.isExpanded
-                ? "arrow.down.right.and.arrow.up.left"
-                : "arrow.up.left.and.arrow.down.right"
-        )
-        let edge = store.sidebarEdge
-        attachItem.title = "Attach to " + edge.displayName
-        attachItem.image = Self.symbol(edge.menuSymbolName)
-        attachItem.isEnabled = true
-        for (item, availableEdge) in zip(attachmentItems, SidebarEdge.allCases) {
-            item.state = edge == availableEdge ? .on : .off
-        }
-        usageSummaryItem.title = usageSummaryTitle(for: records)
-        lastCheckedItem.attributedTitle = NSAttributedString(
-            string: lastCheckedTitle,
-            attributes: [
-                .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
-                .foregroundColor: NSColor.tertiaryLabelColor
-            ]
-        )
-        rebuildAccountItems(for: records)
-    }
-
-    private func updateStatusItem(for records: [ProviderRecord]) {
-        guard let button = statusItem.button else { return }
-        let details = records.map { record in
-            let value = QuotaSummary.highestPercentage(in: [record]).map { "\($0)%" } ?? "—"
-            return "\(record.displayAccountLabel ?? record.provider.displayName): \(value) highest quota usage"
-        }.joined(separator: "\n")
-        button.toolTip = details.isEmpty ? "SideBarAI · Quota usage unavailable" : "SideBarAI\n" + details
-        button.setAccessibilityLabel(button.toolTip)
-    }
-
-    private func observeStoreChanges() {
-        let records = withObservationTracking {
-            _ = store.sidebarEdge
+    private func observeChanges() {
+        withObservationTracking {
+            _ = store.problems
             _ = store.isRefreshing
-            return store.presentationRecords
+            _ = store.lastChecked
+            updateStatusItem()
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                self?.observeStoreChanges()
+                guard let self else { return }
+                self.observeChanges()
+                if self.isMenuOpen { self.updateMenu() }
             }
-        }
-        refreshItem.title = store.isRefreshing ? "Checking Usage…" : "Refresh Usage"
-        refreshItem.isEnabled = !store.isRefreshing
-        updateStatusItem(for: records)
-        if isMenuOpen { updateMenuTitles(for: records) }
-    }
-
-    private func rebuildAccountItems(for records: [ProviderRecord]) {
-        for item in accountItems {
-            menu.removeItem(item)
-        }
-        accountItems.removeAll(keepingCapacity: true)
-
-        var insertionIndex = menu.index(of: lastCheckedItem)
-        for record in records {
-            let summary = usageSummary(for: record)
-            let title = accountAttributedTitle(for: record, summary: summary)
-            let item = NSMenuItem(title: title.string, action: nil, keyEquivalent: "")
-            item.attributedTitle = title
-            item.image = Self.providerImage(for: record.provider)
-
-            var details = accountIdentity(for: record) + [summary]
-            if let snapshot = record.state.snapshot {
-                details += [snapshot.savedResetLabel, snapshot.subscriptionRenewalLabel()]
-                    .compactMap { $0 }
-                details += snapshot.modelUsageDetail?.components(separatedBy: " · ") ?? []
-            }
-            if let error = record.state.errorMessage {
-                details.append(error)
-            }
-            let submenu = NSMenu()
-            submenu.autoenablesItems = false
-            for detail in details {
-                let detailItem = NSMenuItem(title: detail, action: nil, keyEquivalent: "")
-                detailItem.isEnabled = false
-                submenu.addItem(detailItem)
-            }
-            item.submenu = submenu
-            item.toolTip = details.joined(separator: "\n")
-            menu.insertItem(item, at: insertionIndex)
-            accountItems.append(item)
-            insertionIndex += 1
         }
     }
 
-    /// Keep the overview to two lines; the submenu retains the full identity and usage.
-    private func accountAttributedTitle(for record: ProviderRecord, summary: String) -> NSAttributedString {
-        var identity = [record.provider.shortName]
-        if let label = record.displayAccountLabel {
-            identity.append(label.count > 36 ? String(label.prefix(36)) + "…" : label)
+    private func updateStatusItem() {
+        guard let button = statusItem.button else { return }
+        let now = Date()
+        let readings = store.readings
+        let windows = readings.prefix(3).compactMap { $0.state.snapshot?.tightestWindow }
+
+        let meters = windows.map { $0.hasReset(at: now) ? 0 : Int(($0.percentUsed ?? 0).rounded()) }
+        if meters != drawnMeters {
+            drawnMeters = meters
+            button.image = Self.statusGlyph(meters: meters)
         }
+
+        let highest = windows
+            .filter { !$0.hasReset(at: now) }
+            .max { ($0.percentUsed ?? 0) < ($1.percentUsed ?? 0) }
+        let title = store.settings.menuBarShowsPercent ? highest?.percentLabel(at: now) ?? "" : ""
+        if button.title != title { button.title = title }
+        button.imagePosition = title.isEmpty ? .imageOnly : .imageLeading
+
+        let summary = readings.map { record in
+            let name = [record.provider.displayName, accountLabel(for: record)].compactMap { $0 }.joined(separator: ", ")
+            guard let snapshot = record.state.snapshot else { return "\(name): checking" }
+            guard let window = snapshot.tightestWindow else { return "\(name): no limit reported" }
+            guard let percent = window.percentLabel(at: now) else { return "\(name): \(window.label) has reset" }
+            return "\(name): \(percent) of \(window.label)"
+        }.joined(separator: "\n")
+        button.toolTip = summary.isEmpty ? "SideBarAI" : summary
+        button.setAccessibilityLabel(summary.isEmpty ? "SideBarAI" : "SideBarAI\n" + summary)
+    }
+
+    private func updateMenu() {
+        let isExpanded = panelController.isExpanded
+        configure(
+            dashboardItem,
+            isExpanded ? "Close Dashboard" : "Open Dashboard",
+            symbol: isExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+            action: #selector(toggleDashboard(_:))
+        )
+        let isVisible = panelController.isVisible
+        configure(
+            visibilityItem,
+            isVisible ? "Hide Sidebar" : "Show Sidebar",
+            symbol: isVisible ? "eye.slash" : "eye",
+            action: #selector(toggleVisibility(_:))
+        )
+        for item in attachmentMenu.items {
+            item.state = item.representedObject as? String == panelController.attachedEdge?.rawValue ? .on : .off
+        }
+
+        let isRefreshing = store.isRefreshing
+        refreshItem.title = isRefreshing ? "Checking…" : "Refresh Now"
+        refreshItem.isEnabled = !isRefreshing
+        if #available(macOS 14.4, *) {
+            refreshItem.subtitle = isRefreshing ? nil : store.lastChecked.map {
+                CheckStatus.label(lastChecked: $0, refreshing: false, offline: false, now: Date())
+            }
+        }
+        updatesItem.isEnabled = updates.canCheckForUpdates
+
+        for item in rows { menu.removeItem(item) }
+        rows = store.readings.map { row(for: $0, detail: Self.usage(of: $0, now: Date())) }
+            + store.problems.map { row(for: $0, detail: Self.firstSentence($0.state.problem?.message ?? "")) }
+        if !rows.isEmpty { rows.append(.separator()) }
+        for (index, item) in rows.enumerated() {
+            menu.insertItem(item, at: index)
+        }
+    }
+
+    private func row(for record: ProviderRecord, detail: String) -> NSMenuItem {
+        let secondary: [NSAttributedString.Key: Any] = [
+            .font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize),
+            .foregroundColor: NSColor.secondaryLabelColor
+        ]
         let title = NSMutableAttributedString(
-            string: identity[0],
+            string: record.provider.displayName,
             attributes: [
-                .font: NSFont.menuFont(ofSize: 0).withWeight(.semibold),
+                .font: NSFont.systemFont(ofSize: NSFont.menuFont(ofSize: 0).pointSize, weight: .semibold),
                 .foregroundColor: NSColor.labelColor
             ]
         )
-        if identity.count > 1 {
-            title.append(NSAttributedString(
-                string: "  " + identity.dropFirst().joined(separator: " · "),
-                attributes: [
-                    .font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize),
-                    .foregroundColor: NSColor.secondaryLabelColor
-                ]
-            ))
+        if let label = accountLabel(for: record) {
+            let short = label.count > 36 ? String(label.prefix(36)) + "…" : label
+            title.append(NSAttributedString(string: "  " + short, attributes: secondary))
         }
-        title.append(NSAttributedString(
-            string: "\n" + summary,
-            attributes: [
-                .font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize),
-                .foregroundColor: NSColor.secondaryLabelColor
-            ]
-        ))
-        return title
+        title.append(NSAttributedString(string: "\n" + detail, attributes: secondary))
+
+        let item = NSMenuItem(title: title.string, action: #selector(openDashboard(_:)), keyEquivalent: "")
+        item.target = self
+        item.attributedTitle = title
+        item.image = Self.providerImage(for: record.provider)
+        item.representedObject = record.recordID
+        return item
     }
 
-    private func accountIdentity(for record: ProviderRecord) -> [String] {
-        var identity = [record.provider.shortName]
-        if let accountLabel = record.displayAccountLabel {
-            identity.append(accountLabel)
-        }
-        if let planLabel = record.planStatusLabel {
-            identity.append(planLabel)
-        }
-        if record.isActive {
-            identity.append("Active")
-        }
-        return identity
+    /// Only worth the space when the provider has several accounts.
+    private func accountLabel(for record: ProviderRecord) -> String? {
+        store.shownRecords.count(where: { $0.provider == record.provider }) > 1 ? record.displayAccountLabel : nil
     }
 
-    private func usageSummaryTitle(for records: [ProviderRecord]) -> String {
-        guard !records.isEmpty else { return "No provider sessions found" }
-
-        if store.isRefreshing || records.contains(where: { $0.state.isLoading }) {
-            return "Checking \(accountCountDescription(records.count))…"
-        }
-
-        let reportingCount = records.count(where: { $0.state.snapshot != nil })
-        if reportingCount == records.count {
-            return "\(reportingCount) \(reportingCount == 1 ? "account" : "accounts") reporting usage"
-        }
-        if reportingCount > 0 {
-            return "\(reportingCount) of \(records.count) accounts reporting usage"
-        }
-
-        let connectedCount = records.count(where: { record in
-            if case .authenticated = record.state { return true }
-            return false
-        })
-        if connectedCount > 0 {
-            return "\(connectedCount) connected · waiting for usage"
-        }
-        return "No provider usage available"
+    private static func usage(of record: ProviderRecord, now: Date) -> String {
+        guard let snapshot = record.state.snapshot else { return "Checking…" }
+        guard let window = snapshot.tightestWindow else { return "No limit reported" }
+        guard let percent = window.percentLabel(at: now) else { return "\(window.label) has reset" }
+        let usage = "\(window.label) \(percent) used"
+        guard let resetDate = window.resetDate else { return usage }
+        return "\(usage), resets in \(UsageDuration.label(seconds: resetDate.timeIntervalSince(now)))"
     }
 
-    private func accountCountDescription(_ count: Int) -> String {
-        "\(count) \(count == 1 ? "account" : "accounts")"
+    private static func firstSentence(_ message: String) -> String {
+        message.range(of: ". ").map { String(message[..<$0.lowerBound]) + "." } ?? message
     }
 
-    private var lastCheckedTitle: String {
-        guard !store.isRefreshing,
-              let date = store.lastRefreshCompleted ?? store.lastRefreshAttempt else {
-            return store.isRefreshing ? "Last checked: updating…" : "Last checked: —"
-        }
-
-        return "Last checked: \(relativeTime.localizedString(for: date, relativeTo: Date()))"
-    }
-
-    private func usageSummary(for record: ProviderRecord) -> String {
-        guard store.isProviderEnabled(record.provider) else { return "Disabled" }
-        switch record.state {
-        case .loading:
-            return "Checking…"
-        case .authenticated:
-            return "Connected"
-        case .unavailable:
-            return "Needs setup"
-        case let .usage(snapshot):
-            guard let window = snapshot.windows.first else {
-                return snapshot.hasModelUsage ? "Local usage available · quota unavailable" : "No usage data"
-            }
-
-            var quota = "\(window.label): \(window.usageValueLabel)"
-            if let resetDate = window.resetDate {
-                quota += " · resets \(relativeTime.localizedString(for: resetDate, relativeTo: Date()))"
-            }
-            return quota
-        }
+    private func configure(_ item: NSMenuItem, _ title: String, symbol: String, action: Selector, key: String = "") {
+        item.title = title
+        item.image = Self.symbol(symbol)
+        item.action = action
+        item.target = self
+        item.keyEquivalent = key
     }
 
     private static func symbol(_ name: String) -> NSImage? {
@@ -381,7 +280,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     /// Template glyph mirroring the app icon: a window with a meter sidebar docked to it.
-    private static let statusGlyph: NSImage = {
+    /// Each meter is a percentage; without any the glyph shows three fixed ones.
+    private static func statusGlyph(meters: [Int]) -> NSImage {
+        let widths = meters.isEmpty ? [4.5, 3.25, 2.0] : meters.map { max(1, 4.5 * Double($0) / 100) }
         let image = NSImage(size: NSSize(width: 18, height: 16), flipped: false) { _ in
             guard let context = NSGraphicsContext.current else { return false }
             NSColor.black.set()
@@ -401,9 +302,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             NSBezierPath(roundedRect: panelRect, xRadius: 2.5, yRadius: 2.5).fill()
 
             context.compositingOperation = .clear
-            for (index, width) in [4.5, 3.25, 2.0].enumerated() {
+            for (index, width) in widths.enumerated() {
                 let meter = NSRect(x: 11.5, y: 11.25 - Double(index) * 3.75, width: width, height: 1.75)
-                NSBezierPath(roundedRect: meter, xRadius: 0.875, yRadius: 0.875).fill()
+                let radius = min(width, 1.75) / 2
+                NSBezierPath(roundedRect: meter, xRadius: radius, yRadius: radius).fill()
             }
             context.compositingOperation = .sourceOver
             return true
@@ -411,7 +313,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         image.isTemplate = true
         image.accessibilityDescription = "SideBarAI"
         return image
-    }()
+    }
 }
 
 private extension SidebarEdge {
@@ -426,12 +328,5 @@ private extension SidebarEdge {
         case .bottom:
             "rectangle.bottomhalf.inset.filled"
         }
-    }
-}
-
-private extension NSFont {
-    func withWeight(_ weight: NSFont.Weight) -> NSFont {
-        let descriptor = fontDescriptor.addingAttributes([.traits: [NSFontDescriptor.TraitKey.weight: weight]])
-        return NSFont(descriptor: descriptor, size: pointSize) ?? self
     }
 }

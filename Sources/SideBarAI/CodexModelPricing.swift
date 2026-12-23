@@ -3,9 +3,9 @@ import Foundation
 // OMP's openai-codex provider uses ChatGPT authentication, not API-key billing.
 // Rates and product-specific exceptions verified against this OpenAI rate card.
 enum CodexModelPricing {
-    static let verifiedOn = "2026-12-14"
-    static let sourceURL = URL(string: "https://help.openai.com/en/articles/20001415-chatgpt-rate-card-enterprise-token-based-pricing")!
-    static let assumptions = "Current Codex rates, not historical charges. Recorded Fast mode is applied; missing speed assumes Standard. Regional and tool fees excluded."
+    static let verifiedOn = "2026-12-24"
+    static let sourceURL = URL(string: "https://help.openai.com/en/articles/20001415-chatgpt-rate-card-for-enterprise-usd-pricing")!
+    static let assumptions = "Published Codex rates, not your subscription bill. Regional and tool fees are left out."
 
     private struct Rates {
         let input: Double
@@ -20,7 +20,7 @@ enum CodexModelPricing {
         output: Double,
         cacheRead: Double,
         cacheWrite: Double,
-        serviceTier: CodexServiceTier
+        serviceTier: ServiceTier
     ) -> Double? {
         guard input.isFinite, input >= 0,
               output.isFinite, output >= 0,
@@ -39,7 +39,7 @@ enum CodexModelPricing {
             return nil
         }
 
-        // OMP input excludes cache reads/writes. Codex does not charge cache writes, and the
+        // Input excludes cache reads and writes. Codex does not charge cache writes, and the
         // rate card exempts ChatGPT sign-in (OMP's openai-codex) from the long-context surcharge.
         let cost = (input * rates.input + cacheRead * rates.cachedInput + output * rates.output)
             * multiplier / 1_000_000
@@ -80,10 +80,4 @@ enum CodexModelPricing {
             nil
         }
     }
-}
-
-enum CodexServiceTier: Sendable {
-    case standard
-    case fast
-    case unsupported
 }

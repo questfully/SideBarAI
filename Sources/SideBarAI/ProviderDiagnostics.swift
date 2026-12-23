@@ -1,72 +1,132 @@
-import Foundation
-
 enum CredentialReadIssue: Error, Equatable, Sendable {
-    case fileNotFound(path: String)
-    case jsonUnreadable(path: String)
-    case accessTokenMissing(path: String)
+    /// `location` completes "the login in …".
+    case unreadable(location: String)
+    case accessTokenMissing
     case keychainAuthorizationRequired
     case keychainUnavailable
 }
 
-enum ProviderFailureMessage {
-    static func credential(_ issue: CredentialReadIssue, command: String) -> String {
+/// Turns failures into what the user can do about them. CLI output and raw errors never get in: they may hold account details.
+enum ProviderFailure {
+    static let claudeNotSetUp = UsageProblem(
+        kind: .notInstalled,
+        message: "Claude Code is not set up on this Mac. Install it and sign in to see its usage.",
+        command: "claude"
+    )
+
+    static func credential(_ issue: CredentialReadIssue, command: String) -> UsageProblem {
         switch issue {
-        case let .fileNotFound(path):
-            "Credential file not found: \(path). Run `\(command)` to sign in."
-        case let .jsonUnreadable(path):
-            "Credential JSON unreadable: \(path). Run `\(command)` to repair it."
-        case let .accessTokenMissing(path):
-            "Credential JSON has no usable access token: \(path). Run `\(command)` to sign in again."
+        case let .unreadable(location):
+            UsageProblem(
+                kind: .signIn,
+                message: "SideBarAI cannot read the login in \(location). Sign in to Claude Code again.",
+                command: command
+            )
+        case .accessTokenMissing:
+            UsageProblem(
+                kind: .signIn,
+                message: "Claude Code has no saved login. Sign in to Claude Code to see its usage.",
+                command: command
+            )
         case .keychainAuthorizationRequired:
-            "Claude Keychain authorization is required. Open SideBarAI Settings and choose Use Keychain."
+            UsageProblem(
+                kind: .keychain,
+                message: "SideBarAI needs your permission to read Claude Code's login from the Keychain."
+            )
         case .keychainUnavailable:
-            "Claude Code Keychain credential unavailable. Run `\(command)` to sign in, then choose Use Keychain in SideBarAI Settings."
+            UsageProblem(
+                kind: .signIn,
+                message: "The Keychain has no Claude Code login SideBarAI can use. Sign in to Claude Code, then allow Keychain access in Settings.",
+                command: command
+            )
         }
     }
 
-    static func tokenExpired(provider: String, command: String) -> String {
-        "\(provider) token expired. Run `\(command)` to sign in again."
+    static func tokenExpired(command: String) -> UsageProblem {
+        UsageProblem(
+            kind: .signIn,
+            message: "This login has expired. Open Claude Code once to renew it.",
+            command: command
+        )
     }
 
-    static func transport(_ error: UsageTransportError, provider: String, command: String) -> String {
+    static func claude(_ error: UsageTransportError, command: String) -> UsageProblem {
         switch error {
         case .unauthorized:
-            "\(provider) returned HTTP 401. Run `\(command)` to refresh credentials."
+            UsageProblem(
+                kind: .signIn,
+                message: "Claude no longer accepts this login. Sign in to Claude Code again.",
+                command: command
+            )
         case .forbidden:
-            "\(provider) returned HTTP 403. This account is not allowed to read usage."
-        case .invalidPayload:
-            "\(provider) usage payload changed. Try Refresh and update SideBarAI if it persists."
+            UsageProblem(
+                kind: .other,
+                message: "This account is not allowed to see its Claude usage. Sign in to Claude Code with another account."
+            )
+        case .rateLimited:
+            UsageProblem(
+                kind: .temporary,
+                message: "Claude limits how often usage can be checked. SideBarAI waits a while before it asks again."
+            )
         case .network:
-            "\(provider) usage request failed. Check your network connection and try Refresh."
-        case .invalidResponse:
-            "\(provider) returned an invalid response. Try Refresh."
-        case let .httpStatus(status):
-            "\(provider) returned HTTP \(status). Try Refresh."
+            UsageProblem(
+                kind: .temporary,
+                message: "Claude could not be reached. Check your internet connection, then refresh."
+            )
+        case .httpStatus(500...):
+            UsageProblem(
+                kind: .temporary,
+                message: "Claude has a problem on its side right now. Refresh in a few minutes."
+            )
+        case .httpStatus, .invalidResponse, .invalidPayload:
+            UsageProblem(
+                kind: .other,
+                message: "SideBarAI does not understand Claude's answer. Update SideBarAI if this keeps happening."
+            )
         }
     }
-}
 
-enum JWTTokenInspector {
-    static func expiryDate(for token: String) -> Date? {
-        let segments = token.split(separator: ".")
-        guard segments.count >= 2 else { return nil }
-
-        var encodedPayload = String(segments[1])
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let remainder = encodedPayload.count % 4
-        if remainder > 0 {
-            encodedPayload += String(repeating: "=", count: 4 - remainder)
+    static func omp(_ error: any Error) -> UsageProblem {
+        switch error as? UsageCommandError {
+        case .executableNotFound:
+            UsageProblem(
+                kind: .notInstalled,
+                message: "OMP is not installed. Install it and sign in to see its accounts.",
+                command: "omp"
+            )
+        case .timedOut:
+            UsageProblem(kind: .temporary, message: "OMP did not answer in time. Refresh to try again.")
+        case .invalidOutput:
+            UsageProblem(
+                kind: .other,
+                message: "SideBarAI does not understand OMP's answer. Update OMP and SideBarAI if this keeps happening."
+            )
+        case .commandFailed, .outputTooLarge, nil:
+            UsageProblem(kind: .temporary, message: "OMP could not check its accounts. Refresh to try again.")
         }
+    }
 
-        guard let payloadData = Data(base64Encoded: encodedPayload),
-              let object = try? JSONSerialization.jsonObject(with: payloadData),
-              let claims = object as? [String: Any],
-              let expiry = claims["exp"] as? NSNumber,
-              expiry.doubleValue.isFinite else {
-            return nil
+    static let antigravityOutdated = UsageProblem(
+        kind: .other,
+        message: "This Antigravity CLI is too old. Update agy to 1.1.11 or newer, then refresh."
+    )
+
+    static func antigravity(_ error: any Error) -> UsageProblem {
+        switch error as? UsageCommandError {
+        case .executableNotFound:
+            UsageProblem(
+                kind: .notInstalled,
+                message: "The Antigravity CLI is not installed. Install it and sign in to see its usage.",
+                command: "agy"
+            )
+        case .timedOut:
+            UsageProblem(kind: .temporary, message: "Antigravity did not answer in time. Refresh to try again.")
+        case .commandFailed, .invalidOutput, .outputTooLarge, nil:
+            UsageProblem(
+                kind: .signIn,
+                message: "Antigravity did not report any usage. Open agy, sign in, then refresh.",
+                command: "agy"
+            )
         }
-
-        return Date(timeIntervalSince1970: expiry.doubleValue)
     }
 }

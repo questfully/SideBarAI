@@ -2,268 +2,244 @@ import Foundation
 import Testing
 @testable import SideBarAI
 
-@Suite(.serialized)
-@MainActor
 struct OMPUsageTests {
+    /// Codex, Claude and a provider this app does not know, in OMP's own format.
+    private static let document = #"""
+    {"generatedAt":1798049894765,"reports":[
+      {"provider":"openai-codex","fetchedAt":1798049877270,
+       "limits":[
+        {"id":"openai-codex:primary","label":"7 days","scope":{"provider":"openai-codex","windowId":"7d","shared":true},"window":{"id":"7d","label":"7 days","durationMs":604800000,"resetsAt":1798327042000},"amount":{"used":70,"limit":100,"usedFraction":0.7,"unit":"percent"},"status":"warning"},
+        {"id":"openai-codex:secondary","label":"1 hour","scope":{"windowId":"1h"},"window":{"id":"1h","label":"1 hour","durationMs":0},"amount":{"used":0,"limit":100,"usedFraction":0,"unit":"percent"},"status":"ok"}],
+       "resetCredits":{"availableCount":0},
+       "metadata":{"accountId":"codex-one","email":"owner@example.com","orgId":"codex-org","orgName":"prolite","planType":"prolite","credentialId":1}},
+      {"provider":"anthropic","fetchedAt":1798049894029,
+       "limits":[
+        {"id":"anthropic:5h","label":"Claude 5 Hour","window":{"id":"5h","durationMs":18000000,"resetsAt":1798067400000},"amount":{"used":12,"limit":100,"usedFraction":0.12,"unit":"percent"}},
+        {"id":"anthropic:7d","label":"Claude 7 Day","window":{"id":"7d","durationMs":604800000,"resetsAt":1798653600000},"amount":{"used":30,"limit":100,"unit":"percent"}},
+        {"id":"anthropic:7d:fable","label":"Claude 7 Day (Fable)","scope":{"tier":"fable"},"window":{"id":"7d","durationMs":604800000,"resetsAt":1798653600000},"amount":{"used":4,"limit":100,"usedFraction":0.04,"unit":"percent"}},
+        {"id":"anthropic:extra","label":"Claude Extra Usage","scope":{"windowId":"extra"},"amount":{"used":12.4,"limit":50,"usedFraction":0.248,"unit":"usd"}}],
+       "metadata":{"accountId":"claude-one","email":"owner@example.com","orgId":"claude-org","subscriptionPlan":"Max 5x","credentialId":9},
+       "resetCredits":{"availableCount":2,"redeemableCount":1,"credits":[
+         {"id":"a","remainingCount":1,"usable":true,"expiresAt":"2026-12-25T07:59:00.000Z","status":"available"},
+         {"id":"b","remainingCount":0,"usable":false,"expiresAt":"2026-12-24T07:59:00.000Z","status":"redeemed"},
+         {"id":"c","remainingCount":1,"usable":false,"expiresAt":"2026-12-24T08:59:00.000Z","status":"unavailable"}]}},
+      {"provider":"new-thing","fetchedAt":1798049894029,
+       "limits":[{"id":"credits","label":"Monthly Credits","amount":{"used":30,"limit":120,"unit":"credits"}}],
+       "metadata":{"accountId":77,"credentialId":12}}]}
+    """#
+
     @Test
-    func ompAccountsProduceIndependentLiveRecordsWithoutLocalCredentials() async throws {
-        let home = try makeHome()
-        defer { try? FileManager.default.removeItem(at: home) }
-        let name = "SideBarAITests.OMPAccounts.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: name)!
-        defer { defaults.removePersistentDomain(forName: name) }
-        // Use a separate suite and disable all automatic work outside the injected fixtures.
-        defaults.set(false, forKey: "SideBarAI.quotaAlertsEnabled")
-        let data = Data(#"{"reports":[{"provider":"openai-codex","metadata":{"email":"one@example.com","accountId":"chat-one","planType":"plus"},"limits":[{"id":"primary","label":"5 hours","amount":{"used":15,"limit":100,"unit":"percent"},"status":"ok"}]},{"provider":"openai-codex","metadata":{"email":"two@example.com","accountId":"chat-two","planType":"pro"},"limits":[{"id":"primary","label":"5 hours","amount":{"used":42,"limit":100,"unit":"percent"},"status":"ok"}]}]}"#.utf8)
-        let source = OMPUsageSource(
-            runner: StubUsageCommandRunner(data: data),
-            modelUsageSource: OMPModelUsageSource(sessionsDirectory: home), cacheLifetime: 60
-        )
-        let store = UsageStore(
-            adapters: [StubAdapter(provider: .claude, state: .unavailable(message: "fixture")),
-                       StubAdapter(provider: .antigravity, state: .unavailable(message: "fixture"))],
-            defaults: defaults, refreshInterval: .zero,
-            codexAdaptersFactory: { try await DefaultUsageAdapters.makeCodex(ompUsageSource: source) }
-        )
-        defer { store.shutdown() }
-        await waitForRefresh(store)
-        let codexRecords = store.records(for: .chatgpt)
-        #expect(codexRecords.count == 2)
-        #expect(Set(codexRecords.map(\.recordID)).count == 2)
-        #expect(codexRecords.allSatisfy { !$0.isActive && $0.hasUsableCredentials })
-        #expect(Set(codexRecords.compactMap(\.accountLabel)) == ["one@example.com", "two@example.com"])
-        #expect(Set(codexRecords.compactMap(\.planLabel)) == ["plus", "pro"])
-        #expect(codexRecords.allSatisfy { if case .usage = $0.state { true } else { false } })
+    func oneDocumentCoversEveryProvider() async throws {
+        let source = source(Self.document)
+        let accounts = try await source.accounts()
+        #expect(Set(accounts.map(\.provider)) == [.claude, .chatgpt, Provider(rawValue: "new-thing")])
+
+        let codex = try #require(accounts.first { $0.provider == .chatgpt })
+        #expect(codex.planLabel == "prolite")
+        // The same e-mail at another provider does not make the workspace name necessary.
+        #expect(codex.label == "owner@example.com")
+        #expect(codex.localOwners.isSuperset(of: ["cred:openai-codex:1", "chatgpt:codex-one"]))
+        let codexUsage = try #require(try await source.snapshot(for: codex))
+        #expect(codexUsage.windows.map(\.label) == ["Weekly"])
+        #expect(codexUsage.windows.first?.percentUsed == 70)
+        #expect(codexUsage.windows.first?.resetDate == Date(timeIntervalSince1970: 1_798_327_042))
+        #expect(codexUsage.savedResets == nil)
+        #expect(codexUsage.updatedAt == Date(timeIntervalSince1970: 1_798_049_877.27))
+
+        let claude = try #require(accounts.first { $0.provider == .claude })
+        #expect(claude.recordID.hasPrefix("claude:omp-"))
+        #expect(claude.planLabel == "Max 5x")
+        #expect(claude.localOwners.contains("cred:anthropic:9"))
+        let claudeUsage = try #require(try await source.snapshot(for: claude))
+        #expect(claudeUsage.windows.map(\.label) == ["5-hour", "Weekly", "Weekly · Fable", "Extra usage"])
+        #expect(claudeUsage.windows.first?.periodSeconds == 18_000)
+        #expect(claudeUsage.planLabel == "Max 5x")
+        #expect(claudeUsage.sourceLabel == "OMP")
+        let extra = try #require(claudeUsage.windows.last)
+        #expect(extra.unit == .currency)
+        #expect(extra.used == 12.4)
+        #expect(extra.limit == 50)
+        let expiry = try #require(UsageDateParser.iso8601("2026-12-25T07:59:00Z"))
+        #expect(claudeUsage.savedResets == SavedResets(count: 1, expiresAt: expiry))
+
+        let unknown = try #require(accounts.first { $0.provider.rawValue == "new-thing" })
+        // Its account ID is unreadable, so the stored credential identifies it.
+        #expect(unknown.recordID == "new-thing:omp-12")
+        #expect(unknown.label == nil)
+        let credits = try #require(try await source.snapshot(for: unknown)?.windows.first)
+        #expect(credits.label == "Monthly credits")
+        #expect(credits.unit == .percent)
+        #expect(credits.percentUsed == 25)
     }
 
     @Test
-    func codexRediscoveryAndClaudeFetchShareOMPReportCache() async throws {
-        let home = try makeHome()
-        defer { try? FileManager.default.removeItem(at: home) }
-        let name = "SideBarAITests.OMPSharedCache.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: name)!
-        defer { defaults.removePersistentDomain(forName: name) }
-        defaults.set(false, forKey: "SideBarAI.quotaAlertsEnabled")
-        try write(#"{"claudeAiOauth":{"accessToken":"fixture-token"}}"#,
-                  to: home.appendingPathComponent(".claude/.credentials.json"))
-        let data = Data(#"{"reports":[{"provider":"openai-codex","metadata":{"email":"owner@example.com","accountId":"account-one","planType":"plus"},"limits":[{"id":"primary","label":"5 hours","amount":{"used":15,"limit":100,"unit":"percent"},"status":"ok"}]},{"provider":"anthropic","metadata":{"email":"claude@example.com"},"limits":[]}]}"#.utf8)
-        let runner = CountingUsageCommandRunner(data: data)
-        let source = OMPUsageSource(
-            runner: runner, modelUsageSource: OMPModelUsageSource(sessionsDirectory: home), cacheLifetime: 60
-        )
-        let claude = ClaudeUsageAdapter(
-            http: UsageHTTPClient(session: fixtureSession([
-                "/api/oauth/usage": #"{"five_hour":{"utilization":42}}"#
-            ])),
-            credentials: LocalCredentialReader(homeDirectoryURL: home), defaults: defaults,
-            keychainReader: { _ in nil }, ompUsageSource: source
-        )
-        let store = UsageStore(
-            adapters: [claude], defaults: defaults, refreshInterval: .zero,
-            codexAdaptersFactory: { try await DefaultUsageAdapters.makeCodex(ompUsageSource: source) }
-        )
-        defer { store.shutdown() }
-        await waitForRefresh(store)
-        #expect(store.records(for: .chatgpt).count == 1)
-        #expect(store.record(for: .claude)?.state.errorMessage == nil)
+    func discoveryAndEveryCardShareOneCommandRun() async throws {
+        let runner = CountingUsageCommandRunner(data: Data(Self.document.utf8))
+        let source = OMPUsageSource(runner: runner, cacheLifetime: 60)
+        let adapters = try await DefaultUsageAdapters.ompAdapters(source, claudeLogins: [])
+        for adapter in adapters {
+            #expect(await adapter.fetch().snapshot != nil)
+        }
+        #expect(adapters.count == 3)
         #expect(await runner.callCount == 1)
-        let ids = store.records.map(\.recordID)
-        store.refresh()
-        await waitForRefresh(store)
-        #expect(store.records.map(\.recordID) == ids)
-        #expect(await runner.callCount == 1)
     }
 
     @Test
-    func ompUsageJSONMapsCodexReport() throws {
-        let data = Data(
-            #"""
-            {"generatedAt":1788335268904,"reports":[{"provider":"openai-codex","fetchedAt":1788335266190,"limits":[{"id":"openai-codex:primary","label":"5 hours","window":{"durationMs":18000000,"resetsAt":1788339647000},"amount":{"used":74,"limit":100,"usedFraction":0.74,"unit":"percent"},"status":"ok"},{"id":"openai-codex:secondary","label":"7 days","window":{"durationMs":604800000,"resetsAt":1788747866000},"amount":{"used":18,"limit":100,"usedFraction":0.18,"unit":"percent"},"status":"ok"}],"metadata":{"planType":"plus","allowed":true,"email":"owner@example.com","accountId":"account-123"}}]}
-            """#.utf8
-        )
-        let account = CodexAccount(
-            accountKey: "active",
-            accountLabel: "owner@example.com",
-            email: "owner@example.com",
-            isActive: true,
-            chatgptAccountID: "account-123",
-            planLabel: "plus"
-        )
-
-        guard let snapshot = try OMPUsageParser.parse(data).reports.first?.snapshot(for: account) else {
-            Issue.record("Expected OMP Codex report to match account")
-            return
+    func claudeAccountOfAClaudeCodeLoginIsNotListedTwice() async throws {
+        let source = source(Self.document)
+        func providers(coveredBy organizationID: String?) async throws -> Set<Provider> {
+            let login = ClaudeLogin(accountID: "claude-one", organizationID: organizationID, email: nil, planLabel: nil)
+            return Set(try await DefaultUsageAdapters.ompAdapters(source, claudeLogins: [login]).map(\.provider))
         }
-        #expect(snapshot.windows.count == 2)
-        #expect(snapshot.windows.first?.label == "5 hours")
-        #expect(snapshot.windows.first?.used == 74)
-        #expect(snapshot.windows.first?.periodSeconds == 18_000)
-        #expect(snapshot.windows[1].percentUsed == 18)
-        #expect(snapshot.planLabel == "plus")
-        #expect(snapshot.sourceLabel == "OMP usage --json")
+        #expect(try await !providers(coveredBy: "claude-org").contains(.claude))
+        #expect(try await providers(coveredBy: "other-org").contains(.claude))
+        #expect(try await source.claudeAccount(accountID: "claude-one", organizationID: "claude-org") != nil)
+        #expect(try await source.claudeAccount(accountID: "claude-one", organizationID: nil) == nil)
     }
 
     @Test
-    func ompUsageJSONKeepsWarningCodexWindow() throws {
-        let data = Data(
-            #"""
-            {"reports":[{"provider":"openai-codex","limits":[{"id":"openai-codex:primary","label":"5 hours","window":{"durationMs":18000000,"resetsAt":1788339647000},"amount":{"used":94,"limit":100,"unit":"percent"},"status":"warning"}],"metadata":{"planType":"plus","email":"owner@example.com","accountId":"account-123"}}]}
-            """#.utf8
-        )
-        let account = CodexAccount(
-            accountKey: "active",
-            accountLabel: "owner@example.com",
-            email: "owner@example.com",
-            isActive: true,
-            chatgptAccountID: "account-123",
-            planLabel: "plus"
-        )
+    func disabledClaudeAccountOfAClaudeCodeLoginIsNotListed() async throws {
+        let source = source(#"{"reports":[],"disabledCredentials":[{"id":7,"provider":"anthropic","accountId":"claude-one","orgId":"claude-org"}]}"#)
+        let login = ClaudeLogin(accountID: "claude-one", organizationID: "claude-org", email: nil, planLabel: nil)
+        #expect(try await DefaultUsageAdapters.ompAdapters(source, claudeLogins: [login]).isEmpty)
+    }
 
-        guard let snapshot = try OMPUsageParser.parse(data).reports.first?.snapshot(for: account) else {
-            Issue.record("Expected warning Codex usage report to match account")
-            return
+    @Test
+    func workspaceNameAppearsOnlyWhenAccountsWouldLookTheSame() async throws {
+        let accounts = try await source(#"""
+        {"reports":[
+          {"provider":"openai-codex","metadata":{"accountId":"a","email":"two@example.com","orgId":"o1","orgName":"Team"}},
+          {"provider":"openai-codex","metadata":{"accountId":"b","email":"Two@example.com","orgId":"o2","projectId":"p"}},
+          {"provider":"openai-codex","metadata":{"accountId":"c","email":"one@example.com","orgId":"o3","orgName":"Alone"}},
+          {"provider":"openai-codex","metadata":{"accountId":"no-mail"}}]}
+        """#).accounts()
+        #expect(Set(accounts.map(\.label)) == ["two@example.com · Team", "two@example.com · o2 · p", "one@example.com", "no-mail"])
+    }
+
+    @Test
+    func disabledLoginAsksForSignInUntilItIsOld() async throws {
+        let now = Date().timeIntervalSince1970 * 1_000
+        let day = 86_400_000.0
+        let source = source("""
+        {"reports":[],"disabledCredentials":[
+          {"id":7,"provider":"anthropic","email":"recent@example.com","disabledAtMs":\(now - 2 * day)},
+          {"id":8,"provider":"anthropic","email":"undated@example.com"},
+          {"id":9,"provider":"anthropic","email":"old@example.com","disabledAtMs":\(now - 31 * day)},
+          {"id":10}]}
+        """)
+        let adapters = try await DefaultUsageAdapters.ompAdapters(source, claudeLogins: [])
+        #expect(Set(adapters.map(\.accountLabel)) == ["recent@example.com", "undated@example.com"])
+        for adapter in adapters {
+            let problem = try #require(await adapter.fetch().problem)
+            #expect(problem.kind == .signIn)
+            #expect(problem.command == "omp")
         }
-        #expect(snapshot.windows.count == 1)
-        #expect(snapshot.windows.first?.label == "5 hours")
-        #expect(snapshot.windows.first?.used == 94)
-        #expect(snapshot.windows.first?.percentUsed == 94)
     }
 
     @Test
-    func codexAdapterUsesOMPUsageJSONOnly() async throws {
-        let home = try makeHome()
-        defer { try? FileManager.default.removeItem(at: home) }
-        let ompData = Data(#"{"reports":[{"provider":"openai-codex","limits":[{"id":"primary","label":"5 hours","amount":{"used":74,"limit":100,"unit":"percent"},"status":"ok"}],"metadata":{"planType":"plus","email":"owner@example.com","accountId":"account-123"}}]}"#.utf8)
-        let source = OMPUsageSource(
-            runner: StubUsageCommandRunner(data: ompData),
-            modelUsageSource: OMPModelUsageSource(sessionsDirectory: home), cacheLifetime: 60
-        )
-        let adapters = try await DefaultUsageAdapters.makeCodex(ompUsageSource: source)
-        let adapter = try #require(adapters.first)
-        guard case let .usage(snapshot) = await adapter.fetch() else {
-            Issue.record("Expected OMP usage snapshot")
-            return
-        }
-        #expect(snapshot.windows.first?.used == 74)
-        #expect(snapshot.sourceLabel == "OMP usage --json")
-        #expect(snapshot.planLabel == "plus")
+    func workingLoginBeatsADisabledOneOfTheSameAccount() async throws {
+        let source = source(#"""
+        {"reports":[{"provider":"anthropic","limits":[{"id":"5h","amount":{"used":5,"limit":100,"unit":"percent"}}],
+          "metadata":{"accountId":"a","email":"owner@example.com","credentialId":9}}],
+         "disabledCredentials":[{"id":7,"provider":"anthropic","accountId":"a","email":"Owner@example.com"}]}
+        """#)
+        let accounts = try await source.accounts()
+        #expect(accounts.count == 1)
+        let account = try #require(accounts.first)
+        #expect(!account.isDisabled)
+        #expect(account.localOwners.isSuperset(of: ["cred:anthropic:7", "cred:anthropic:9"]))
+        #expect(try await source.snapshot(for: account)?.windows.first?.used == 5)
     }
 
     @Test
-    func ompUsageDoesNotMatchConflictingAccountIDsWithSameEmail() throws {
-        let reportJSON = """
-        {
-          "provider": "openai-codex",
-          "metadata": {
-            "accountId": "account-A",
-            "email": "user@example.com"
-          },
-          "limits": []
-        }
-        """
-        let report = try JSONDecoder().decode(OMPUsageReport.self, from: Data(reportJSON.utf8))
-        let conflictingAccount = CodexAccount(
-            accountKey: "account-B",
-            accountLabel: "user@example.com",
-            email: "user@example.com",
-            isActive: true,
-            chatgptAccountID: "account-B"
-        )
-        #expect(report.snapshot(for: conflictingAccount) == nil)
+    func malformedLimitsAreLeftOutAndTheRestIsKept() async throws {
+        let windows = try await windows(#"""
+        {"id":"","label":"No ID","amount":{"used":10,"limit":100,"unit":"percent"}},
+        {"id":"broken","amount":{"used":"not-a-number","limit":100,"unit":"percent"}},
+        {"id":"negative-used","amount":{"used":-1,"limit":100,"unit":"percent"}},
+        {"id":"negative-limit","amount":{"used":10,"limit":-100,"unit":"percent"}},
+        {"id":"no-amount","label":"Nothing"},
+        null,
+        {"id":"duplicate","label":"First","amount":{"used":20,"limit":100,"unit":"percent"}},
+        {"id":"duplicate","label":"Second","amount":{"used":30,"limit":100,"unit":"percent"}},
+        {"id":"fraction","label":"Fraction","amount":{"usedFraction":0.25,"limit":1,"unit":"percent"}},
+        {"id":"of-one","label":"Of one","amount":{"used":0.5,"limit":1,"unit":"percent"}}
+        """#)
+        #expect(windows.map(\.label) == ["No ID", "First", "Second", "Fraction", "Of one"])
+        #expect(windows.map(\.percentUsed) == [10, 20, 30, 25, 50])
+        #expect(Set(windows.map(\.id)).count == windows.count)
+        #expect(windows.allSatisfy { !$0.id.isEmpty })
     }
 
     @Test
-    func ompParserSalvagesMalformedLimitsAndScalesFractionalPercentages() throws {
-        let data = Data(
-            #"""
-            {
-              "reports": [{
-                "provider": "openai-codex",
-                "limits": [
-                  {"id": "", "label": "No ID", "amount": {"used": 10, "limit": 100, "unit": "percent"}},
-                  {"id": "broken", "amount": {"used": "not-a-number", "limit": 100, "unit": "percent"}},
-                  {"id": "duplicate", "label": "First", "amount": {"used": 20, "limit": 100, "unit": "percent"}},
-                  {"id": "duplicate", "label": "Second", "amount": {"used": 30, "limit": 100, "unit": "percent"}},
-                  {"id": "fraction", "label": "Fraction", "amount": {"usedFraction": 0.25, "limit": 1, "unit": "percent"}}
-                ],
-                "metadata": {"email": "owner@example.com", "accountId": "account-123"}
-              }]
-            }
-            """#.utf8
-        )
-        let account = CodexAccount(
-            accountKey: "active",
-            accountLabel: "owner@example.com",
-            email: "owner@example.com",
-            isActive: true,
-            chatgptAccountID: "account-123"
-        )
-
-        guard let snapshot = try OMPUsageParser.parse(data).reports.first?.snapshot(for: account) else {
-            Issue.record("Expected the valid OMP limits to produce a snapshot")
-            return
-        }
-
-        #expect(snapshot.windows.count == 4)
-        #expect(Set(snapshot.windows.map(\.id)).count == snapshot.windows.count)
-        #expect(snapshot.windows.allSatisfy { !$0.id.isEmpty })
-        let fraction = snapshot.windows.first { $0.label == "Fraction" }
-        #expect(fraction?.used == 25)
-        #expect(fraction?.limit == 100)
-        #expect(fraction?.percentUsed == 25)
+    func countsStayRawOnlyWithALimit() async throws {
+        let windows = try await windows(#"""
+        {"id":"tokens","amount":{"used":500,"limit":2000,"unit":"tokens"}},
+        {"id":"requests","amount":{"used":3,"limit":10,"usedFraction":0.3,"unit":"requests"}},
+        {"id":"share","amount":{"used":3,"usedFraction":0.5,"unit":"requests"}},
+        {"id":"endless","amount":{"used":3,"unit":"requests"}},
+        {"id":"power","amount":{"used":1,"limit":4,"unit":"kwh"}}
+        """#)
+        #expect(windows.map(\.id) == ["tokens", "requests", "share", "power"])
+        #expect(windows.map(\.unit) == [.tokens, .requests, .percent, .percent])
+        #expect(windows.map(\.used) == [500, 3, 50, 25])
+        #expect(windows.map(\.limit) == [2000, 10, 100, 100])
     }
 
     @Test
-    func ompParserDropsNegativeUsageButKeepsValidLimits() throws {
-        let data = Data(
-            #"""
-            {
-              "reports": [{
-                "provider": "openai-codex",
-                "limits": [
-                  {"id": "negative-used", "amount": {"used": -1, "limit": 100, "unit": "percent"}},
-                  {"id": "negative-limit", "amount": {"used": 10, "limit": -100, "unit": "percent"}},
-                  {"id": "valid", "amount": {"used": 10, "limit": 100, "unit": "percent"}}
-                ],
-                "metadata": {"email": "owner@example.com"}
-              }]
-            }
-            """#.utf8
-        )
-        let account = CodexAccount(
-            accountKey: "active",
-            accountLabel: "owner@example.com",
-            email: "owner@example.com",
-            isActive: true
-        )
-        let snapshot = try OMPUsageParser.parse(data).reports.first?.snapshot(for: account)
-        #expect(snapshot?.windows.count == 1)
-        #expect(snapshot?.windows.first?.id == "valid")
-        #expect(snapshot?.windows.first?.percentUsed == 10)
+    func windowsOfTheSamePeriodStayDistinguishable() async throws {
+        let windows = try await windows(#"""
+        {"id":"a","label":"Gemini 3 Pro 5h","window":{"durationMs":18000000},"amount":{"usedFraction":0.1}},
+        {"id":"b","label":"Gemini 3 Flash 5h","window":{"durationMs":18000000},"amount":{"usedFraction":0.2}},
+        {"id":"c","label":"Grok Build (Weekly)","window":{"durationMs":604800000},"amount":{"usedFraction":0.3}}
+        """#)
+        #expect(windows.map(\.label) == ["Gemini 3 Pro 5h", "Gemini 3 Flash 5h", "Weekly"])
     }
 
     @Test
-    func ompAccountIDConflictOverridesMatchingEmail() throws {
-        let data = Data(
-            #"""
-            {
-              "reports": [{
-                "provider": "openai-codex",
-                "limits": [{"id": "primary", "amount": {"used": 10, "limit": 100, "unit": "percent"}}],
-                "metadata": {"email": "owner@example.com", "accountId": "other-account"}
-              }]
-            }
-            """#.utf8
-        )
-        let account = CodexAccount(
-            accountKey: "active",
-            accountLabel: "owner@example.com",
-            email: "owner@example.com",
-            isActive: true,
-            chatgptAccountID: "account-123"
-        )
+    func savedResetsFallBackToAvailableCredits() async throws {
+        let available = try await snapshot(resetCredits: #"""
+        {"availableCount":2,"credits":[
+          {"expiresAt":"2027-02-01T00:00:00Z","status":"available","remainingCount":1},
+          {"expiresAt":"2027-01-15T08:00:00Z","status":"available","remainingCount":1},
+          {"expiresAt":"2027-01-01T00:00:00Z","status":"available","remainingCount":0}]}
+        """#)
+        #expect(available.savedResets == SavedResets(count: 2, expiresAt: Date(timeIntervalSince1970: 1_800_000_000)))
+        let none = try await snapshot(resetCredits: #"{"availableCount":2,"redeemableCount":0}"#)
+        #expect(none.savedResets == nil)
+    }
 
-        let snapshot = try OMPUsageParser.parse(data).reports.first?.snapshot(for: account)
-        #expect(snapshot == nil)
+    @Test
+    func unknownProvidersGetAStableNameColorAndSymbol() {
+        let unknown = Provider(ompID: "New-Thing")
+        #expect(unknown.rawValue == "new-thing")
+        #expect(unknown.displayName == "New Thing")
+        #expect(unknown.colorHex == "#5B8DEF")
+        #expect(Provider(ompID: "acme").colorHex == "#8A9A3B")
+        #expect(unknown.systemImage == "n.circle.fill")
+        #expect(Provider(ompID: "openai-codex") == .chatgpt)
+        #expect(Provider(ompID: "anthropic") == .claude)
+        #expect(Provider(ompID: "google-antigravity") == .antigravity)
+        #expect(Provider(ompID: "github-copilot").displayName == "GitHub Copilot")
+    }
+
+    private func source(_ json: String) -> OMPUsageSource {
+        OMPUsageSource(runner: StubUsageCommandRunner(data: Data(json.utf8)), cacheLifetime: 60)
+    }
+
+    private func windows(_ limits: String) async throws -> [UsageWindow] {
+        try await snapshot(limits: limits).windows
+    }
+
+    private func snapshot(
+        limits: String = #"{"id":"5h","amount":{"used":5,"limit":100,"unit":"percent"}}"#,
+        resetCredits: String = "null"
+    ) async throws -> UsageSnapshot {
+        let source = source("""
+        {"reports":[{"provider":"new-thing","metadata":{"email":"owner@example.com"},
+          "limits":[\(limits)],"resetCredits":\(resetCredits)}]}
+        """)
+        let account = try #require(try await source.accounts().first)
+        return try #require(try await source.snapshot(for: account))
     }
 }

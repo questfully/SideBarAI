@@ -1,4 +1,5 @@
-import CoreGraphics
+import Foundation
+import SwiftUI
 import Testing
 @testable import SideBarAI
 
@@ -13,19 +14,87 @@ struct PresentationTests {
     }
 
     @Test
-    func peekTailPointsAtTheRail() {
-        let panel = CGRect(x: 100, y: 100, width: 64, height: 140)
-        #expect(SidebarFramePlacement.peekTailEdge(peek: CGRect(x: 0, y: 100, width: 90, height: 100), panel: panel) == .trailing)
-        #expect(SidebarFramePlacement.peekTailEdge(peek: CGRect(x: 174, y: 100, width: 90, height: 100), panel: panel) == .leading)
-        // AppKit y grows upward: a bubble above the rail points down at it.
-        #expect(SidebarFramePlacement.peekTailEdge(peek: CGRect(x: 80, y: 250, width: 90, height: 100), panel: panel) == .bottom)
-        #expect(SidebarFramePlacement.peekTailEdge(peek: CGRect(x: 80, y: 0, width: 90, height: 90), panel: panel) == .top)
+    func meterShowsRealAmountsAndNeverRoundsUpToTheLimit() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func value(_ used: Double, _ limit: Double?, _ unit: UsageUnit) -> String {
+            UsageWindow(id: "quota", label: "Quota", used: used, limit: limit, unit: unit, resetDate: nil)
+                .valueLabel(at: now)
+        }
+        #expect(value(11.6, 100, .percent) == "12% used")
+        #expect(value(99.6, 100, .percent) == "99% used")
+        #expect(value(100, 100, .percent) == "100% used")
+        #expect(value(12.4, 50, .currency) == "$12.40 of $50.00")
+        #expect(value(0.004, nil, .currency) == "$0.0040")
+        #expect(value(258, nil, .requests) == "258 requests")
+        #expect(value(400, nil, .tokens) == "400 tokens")
     }
 
     @Test
-    func valueLabelUsesTheSharedCurrencyFormat() {
-        let window = UsageWindow(id: "spend", label: "Spend", used: 0.004, limit: nil, unit: .currency,
-                                 resetDate: nil, providerReportedPercentage: false)
-        #expect(window.usageValueLabel == "$0.0040")
+    func countdownGivesWayToResetInsteadOfShowingAnOldPercentage() {
+        let reset = Date(timeIntervalSince1970: 1_800_000_000)
+        let window = UsageWindow(id: "week", label: "Weekly", used: 98, limit: 100, unit: .percent,
+                                 resetDate: reset, periodSeconds: 604_800)
+        #expect(window.countdown(at: reset.addingTimeInterval(-183_600)) == "Resets in 2d 3h")
+        #expect(window.countdown(at: reset.addingTimeInterval(-17_340)) == "Resets in 4h 49m")
+        #expect(window.countdown(at: reset.addingTimeInterval(-120)) == "Resets in 2m")
+        #expect(window.countdown(at: reset.addingTimeInterval(-10)) == "Resets soon")
+        #expect(window.countdown(at: reset) == nil)
+        #expect(window.valueLabel(at: reset) == "Reset")
+        #expect(window.percentLabel(at: reset.addingTimeInterval(1)) == nil)
+    }
+
+    @Test
+    func checkedTimeDistinguishesCheckingFromOffline() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let last = now.addingTimeInterval(-1_500)
+        #expect(CheckStatus.label(lastChecked: last, refreshing: true, offline: true, now: now) == "Checking…")
+        #expect(CheckStatus.label(lastChecked: now, refreshing: false, offline: false, now: now) == "Checked just now")
+        #expect(CheckStatus.label(lastChecked: last, refreshing: false, offline: false, now: now) == "Checked 25 min ago")
+        #expect(CheckStatus.label(lastChecked: last, refreshing: false, offline: true, now: now) == "Offline, last reading 25 min ago")
+        #expect(CheckStatus.label(lastChecked: now, refreshing: false, offline: true, now: now) == "Offline, last reading just now")
+        #expect(CheckStatus.label(lastChecked: now.addingTimeInterval(-3600), refreshing: false, offline: false, now: now) == "Checked 1h ago")
+        #expect(CheckStatus.label(lastChecked: now.addingTimeInterval(-7500), refreshing: false, offline: true, now: now) == "Offline, last reading 2h ago")
+        #expect(CheckStatus.label(lastChecked: now.addingTimeInterval(-259_200), refreshing: false, offline: false, now: now) == "Checked 3d ago")
+    }
+
+    @Test
+    func savedResetsUseCalendarDaysAndLocalTime() throws {
+        let calendar = Calendar(identifier: .gregorian)
+        let now = try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: 22, hour: 9)))
+        let today = now.addingTimeInterval(3600)
+        let tomorrow = try #require(calendar.date(byAdding: .day, value: 1, to: today))
+        let later = try #require(calendar.date(byAdding: .day, value: 4, to: today))
+        let time = today.formatted(date: .omitted, time: .shortened)
+        let day = later.formatted(.dateTime.month(.abbreviated).day())
+        let single = SavedResets(count: 1, expiresAt: today)
+        #expect(single.readyLabel == "1 limit reset ready")
+        #expect(single.expiryLabel(at: now, calendar: calendar) == "Expires today, \(time)")
+        #expect(single.expiryLabel(at: today, calendar: calendar) == nil)
+        let pair = SavedResets(count: 2, expiresAt: tomorrow)
+        #expect(pair.readyLabel == "2 limit resets ready")
+        #expect(pair.expiryLabel(at: now, calendar: calendar) == "Expires tomorrow, \(time)")
+        let future = SavedResets(count: 3, expiresAt: later)
+        #expect(future.expiryLabel(at: now, calendar: calendar) == "Expires \(day), \(time)")
+        #expect(single.expiryLabel(at: now, includeTime: false, calendar: calendar) == "Expires today")
+        #expect(pair.expiryLabel(at: now, includeTime: false, calendar: calendar) == "Expires tomorrow")
+        #expect(future.expiryLabel(at: now, includeTime: false, calendar: calendar) == "Expires \(day)")
+    }
+
+    @Test @MainActor
+    func tailFitsInsideBubbleEvenAtCorners() {
+        let rect = CGRect(x: 12, y: 30, width: 300, height: 186)
+        for edge in [Edge.top, .bottom, .leading, .trailing] {
+            for position: CGFloat in [-2, 0, 0.5, 1, 3] {
+                let path = PeekBubble(tail: PeekTail(edge: edge, position: position)).path(in: rect)
+                #expect(path.boundingRect == rect)
+                let middle: CGPoint = switch edge {
+                case .top: CGPoint(x: rect.midX, y: rect.minY + 1)
+                case .bottom: CGPoint(x: rect.midX, y: rect.maxY - 1)
+                case .leading: CGPoint(x: rect.minX + 1, y: rect.midY)
+                case .trailing: CGPoint(x: rect.maxX - 1, y: rect.midY)
+                }
+                #expect(path.contains(middle) == (position == 0.5))
+            }
+        }
     }
 }

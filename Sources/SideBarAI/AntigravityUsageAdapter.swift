@@ -10,17 +10,14 @@ struct AntigravityUsageAdapter: UsageProviderAdapter {
         versionRunner: (any UsageCommandRunning)? = nil,
         usageRunner: (any UsageCommandRunning)? = nil
     ) {
-        let executable = ProcessUsageCommandRunner.resolveExecutable(named: "agy")
         self.versionRunner = versionRunner ?? ProcessUsageCommandRunner(
             executableName: "agy", arguments: ["--version"],
-            executableURL: executable, timeout: 5, isolatedWorkingDirectory: true,
-            preventsApplicationLaunches: true
+            timeout: 5, isolatedWorkingDirectory: true, preventsApplicationLaunches: true
         )
         self.usageRunner = usageRunner ?? ProcessUsageCommandRunner(
             executableName: "agy",
             arguments: ["-p", "/usage", "--output-format", "json", "--print-timeout", "60s"],
-            executableURL: executable, timeout: 65, isolatedWorkingDirectory: true,
-            preventsApplicationLaunches: true
+            timeout: 65, isolatedWorkingDirectory: true, preventsApplicationLaunches: true
         )
     }
 
@@ -29,22 +26,16 @@ struct AntigravityUsageAdapter: UsageProviderAdapter {
             let version = try await versionRunner.run()
             // Older versions can interpret /usage as a model prompt. Fail closed.
             guard Self.supportsUsageReport(version) else {
-                return .unavailable(message: "Update Antigravity CLI to agy 1.1.11 or newer, then refresh.")
+                return .unavailable(ProviderFailure.antigravityOutdated)
             }
             let windows = try Self.parseUsageReport(await usageRunner.run())
             return .usage(UsageSnapshot(
-                windows: windows, updatedAt: Date(), accountLabel: nil, planLabel: nil,
-                sourceLabel: "Antigravity CLI (agy)"
+                windows: windows, updatedAt: Date(), sourceLabel: "Antigravity CLI"
             ))
         } catch is CancellationError {
             return .loading
-        } catch UsageCommandError.executableNotFound {
-            return .unavailable(message: "Install Antigravity CLI, run 'agy' to sign in, then refresh.")
-        } catch UsageCommandError.timedOut {
-            return .unavailable(message: "Antigravity quota check timed out. Sign in manually with 'agy', then refresh. Background checks cannot open sign-in windows.")
         } catch {
-            // CLI diagnostics may contain account details; never surface raw output.
-            return .unavailable(message: "Antigravity quotas unavailable. Sign in manually with 'agy' and check /usage, then refresh. Background checks cannot open sign-in windows.")
+            return .unavailable(ProviderFailure.antigravity(error))
         }
     }
 
@@ -87,7 +78,7 @@ struct AntigravityUsageAdapter: UsageProviderAdapter {
                     label = "5-hour"
                 case "weekly":
                     period = 7 * 24 * 60 * 60
-                    label = "7-day"
+                    label = "Weekly"
                 default:
                     continue
                 }
@@ -97,7 +88,7 @@ struct AntigravityUsageAdapter: UsageProviderAdapter {
                     id: id, label: "\(name) · \(label)", used: (1 - remaining) * 100,
                     limit: 100, unit: .percent,
                     resetDate: UsageDateParser.iso8601(bucket["reset_time"] as? String),
-                    providerReportedPercentage: true, periodSeconds: period
+                    periodSeconds: period
                 ))
             }
         }

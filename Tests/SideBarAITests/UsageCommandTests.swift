@@ -26,6 +26,20 @@ struct UsageCommandTests {
     }
 
     @Test
+    func executableInstalledAfterLaunchIsFound() async throws {
+        let scriptURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SideBarAI-late-\(UUID().uuidString).sh")
+        defer { try? FileManager.default.removeItem(at: scriptURL) }
+        let runner = ProcessUsageCommandRunner(executableName: scriptURL.path)
+        await #expect(throws: UsageCommandError.executableNotFound) { _ = try await runner.run() }
+
+        try Data("#!/bin/sh\nprintf installed\n".utf8).write(to: scriptURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        let output = try await runner.run()
+        #expect(String(decoding: output, as: UTF8.self) == "installed")
+    }
+
+    @Test
     func sharedDateParserHandlesConcurrentFormats() async {
         let cases: [(String, Double?)] = [
             ("2027-01-15T08:00:00.123Z", 1_800_000_000.123),

@@ -1,330 +1,318 @@
-import Charts
-import Foundation
 import SwiftUI
 
-@MainActor
 struct UsageCardView: View {
+    let store: UsageStore
     let record: ProviderRecord
-    var history: [UsageHistory.Sample] = []
-    @Environment(\.sideBarLiquidGlassEnabled) private var usesLiquidGlass
-
-    private var cardShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-    }
+    let offline: Bool
+    let showInsights: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            header
-            content
+        VStack(alignment: .leading, spacing: 12) {
+            QuotaReading(record: record, history: store.history, isInteractive: true, offline: offline)
+            if let report = store.localUsage(for: record) {
+                Divider()
+                AccountUsage(report: report, provider: record.provider, showInsights: showInsights)
+            }
         }
-        .padding(14)
-        .background(usesLiquidGlass ? SideBarTheme.glassSurface : SideBarTheme.panel, in: cardShape)
-        .sideBarGlassEffect(in: cardShape)
-        .overlay { cardShape.strokeBorder(SideBarTheme.border, lineWidth: 0.5) }
-        .accessibilityElement(children: .contain)
     }
+}
 
-    private var header: some View {
-        HStack(spacing: 9) {
-            ProviderIcon(provider: record.provider, size: 25, tint: record.provider.accentColor)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text(record.provider.displayName)
-                        .font(.system(size: 14, weight: .semibold))
-                        .layoutPriority(1)
-                    if record.isActive {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                            .accessibilityLabel("Active account")
-                            .help("Active account")
+struct QuotaReading: View {
+    let record: ProviderRecord
+    let history: WindowHistory
+    let isInteractive: Bool
+    let offline: Bool
+    @State private var expandedWindow: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            QuotaHeader(record: record, history: history)
+            if let snapshot = record.state.snapshot {
+                ForEach(snapshot.windows) { window in
+                    QuotaWindowRow(window: window, color: record.provider.accentColor,
+                                   samples: history.samples(recordID: record.id, window: window),
+                                   isInteractive: isInteractive, expandedWindow: $expandedWindow)
+                }
+                if let saved = snapshot.savedResets {
+                    SavedResetLine(saved: saved, includeTime: isInteractive)
+                }
+                if let reason = record.staleReason {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Image(systemName: "wifi.exclamationmark").accessibilityHidden(true)
+                        let reading = "Reading from \(snapshot.updatedAt.formatted(date: .omitted, time: .shortened))."
+                        Text(offline ? reading : "\(reading) \(reason.message)")
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    if let plan = record.planStatusLabel {
-                        Text(plan)
-                            .foregroundStyle(.secondary)
+                    .font(SideBarTheme.caption)
+                    .foregroundStyle(.secondary)
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Checking usage").font(SideBarTheme.label)
+                    Capsule().fill(SideBarTheme.track).frame(height: 6)
+                    Text("Checking reset time").font(SideBarTheme.caption)
+                }
+                .redacted(reason: .placeholder)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Checking usage")
+            }
+        }
+    }
+}
+
+private struct QuotaHeader: View {
+    let record: ProviderRecord
+    let history: WindowHistory
+
+    var body: some View {
+        HStack(spacing: 8) {
+            ProviderIcon(provider: record.provider, size: 24, tint: record.provider.accentColor)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Text(record.provider.displayName).font(SideBarTheme.headline).layoutPriority(1)
+                    if let plan = record.displayPlanLabel {
+                        Text(plan).font(SideBarTheme.caption)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(SideBarTheme.hoverFill, in: Capsule())
                             .help(plan)
                     }
                 }
-                .lineLimit(1)
-                Text(accountLabel ?? sourceLabel)
-                    .foregroundStyle(Color.primary.opacity(0.72))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .help(accountLabel ?? sourceLabel)
-            }
-            .font(.system(size: 11))
-            Spacer(minLength: 0)
-            if let peak = QuotaSummary.highestPercentage(in: [record]) {
-                if history.count > 1 {
-                    Chart(history, id: \.date) {
-                        LineMark(x: .value("Time", $0.date), y: .value("Peak used", min($0.percent, 100)))
-                            .lineStyle(StrokeStyle(lineWidth: 1.5, lineJoin: .round))
-                    }
-                    .chartXAxis(.hidden)
-                    .chartYAxis(.hidden)
-                    .chartYScale(domain: 0...100)
-                    .foregroundStyle(record.provider.accentColor)
-                    .frame(width: 46, height: 22)
-                    .help("Peak usage over the last 7 days")
-                    .accessibilityLabel("Peak usage trend over the last 7 days")
+                if let account = record.displayAccountLabel {
+                    Text(account).font(SideBarTheme.caption).foregroundStyle(.secondary)
+                        .truncationMode(.middle).help(account)
                 }
-                VStack(alignment: .trailing, spacing: 0) {
-                    Text("\(peak)%")
-                        .font(.system(size: 21, weight: .semibold, design: .rounded))
-                        .foregroundStyle(SideBarTheme.usageColor(percentUsed: Double(peak), normal: .primary))
-                        .monospacedDigit()
-                    Text("Peak used")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                }
-                .fixedSize()
-                .accessibilityElement(children: .ignore)
-                .accessibilityLabel("Peak quota usage \(peak)%")
-            }
-        }
-    }
-
-    private var accountLabel: String? {
-        record.displayAccountLabel
-    }
-
-    @ViewBuilder
-    private var content: some View {
-        switch record.state {
-        case .loading:
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(SideBarTheme.secondaryText)
-                Text("Reading provider usage…")
-                    .font(SideBarTheme.body)
-                    .foregroundStyle(SideBarTheme.secondaryText)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-
-        case let .authenticated(stateAccountLabel):
-            StatusMessage(
-                icon: "checkmark.circle",
-                title: "Connected",
-                detail: accountLabel ?? stateAccountLabel ?? "Credentials found; waiting for usage data."
-            )
-
-        case let .unavailable(message):
-            StatusMessage(
-                icon: "exclamationmark.triangle",
-                title: "Unavailable",
-                detail: message
-            )
-
-        case let .usage(snapshot):
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(snapshot.windows) { window in
-                    UsageWindowRow(window: window, accent: record.provider.accentColor)
-                }
-                ForEach([snapshot.savedResetLabel, snapshot.subscriptionRenewalLabel()].compactMap { $0 }, id: \.self) { label in
-                    Label(label, systemImage: "calendar")
-                        .font(.system(size: 11))
-                        .foregroundStyle(SideBarTheme.secondaryText)
-                }
-                TimelineView(.everyMinute) { _ in
-                    if snapshot.hasModelUsage {
-                        ModelUsageSummaryView(
-                            snapshot: snapshot,
-                            source: "\(snapshot.sourceLabel) · \(snapshot.updatedLabel)"
-                        )
-                    } else {
-                        Text("\(snapshot.sourceLabel) · \(snapshot.updatedLabel)")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
+            if let window = record.state.snapshot?.tightestWindow {
+                TimelineView(.everyMinute) { context in
+                    if let label = window.percentLabel(at: context.date) {
+                        HStack(spacing: 8) {
+                            let samples = history.samples(recordID: record.id, window: window)
+                            if !samples.isEmpty, let reset = window.resetDate, let period = window.periodSeconds {
+                                WindowSketch(samples: samples, reset: reset, period: period, color: record.provider.accentColor)
+                            }
+                            VStack(alignment: .trailing, spacing: 0) {
+                                Text(label).font(SideBarTheme.figure(22))
+                                    .foregroundStyle(SideBarTheme.level(window.percentUsed, normal: .primary))
+                                    .fixedSize()
+                                Text(window.label).font(SideBarTheme.caption).foregroundStyle(.secondary)
+                                    .help(window.label)
+                            }
+                            .frame(maxWidth: 82, alignment: .trailing)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .accessibilityElement(children: .ignore)
+                            .accessibilityLabel("\(window.label), \(label) used")
+                        }
                     }
                 }
             }
         }
+        .lineLimit(1)
     }
-
-    private var sourceLabel: String {
-        switch record.state {
-        case let .usage(snapshot):
-            snapshot.sourceLabel
-        default:
-            record.provider.sourceDescription
-        }
-    }
-
 }
 
-@MainActor
-private struct UsageWindowRow: View {
+private struct QuotaWindowRow: View {
     let window: UsageWindow
-    let accent: Color
+    let color: Color
+    let samples: [WindowHistory.Sample]
+    let isInteractive: Bool
+    @Binding var expandedWindow: String?
+    @State private var hovering = false
 
-    private var progress: Double? {
-        window.percentUsed.map { min(max($0, 0), 100) / 100 }
-    }
-
-    private var levelColor: Color {
-        SideBarTheme.usageColor(percentUsed: window.percentUsed, normal: accent)
-    }
+    private var expanded: Bool { expandedWindow == window.id }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(window.label)
-                    .font(.system(size: 12, weight: .medium))
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 0)
-                TimelineView(.everyMinute) { _ in
-                    Text(window.resetCountdownLabel)
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.primary.opacity(0.72))
-                        .help(window.resetClockLabel ?? window.resetCountdownLabel)
+        TimelineView(.everyMinute) { context in
+            let now = context.date
+            let pace = UsagePace(window, now: now)
+            if isInteractive, let pace, let reset = window.resetDate, let period = window.periodSeconds,
+               let percent = window.percentUsed {
+                VStack(spacing: 12) {
+                    HoverButton(action: { expandedWindow = expanded ? nil : window.id }) {
+                        reading(now: now, pace: pace)
+                            .padding(5)
+                    }
+                    .padding(-5)
+                    .onHover { hovering = $0 }
+                    .accessibilityHint(expanded ? "Hide usage chart" : "Show usage chart")
+                    if expanded {
+                        WindowChart(samples: samples, reset: reset, period: period, now: now,
+                                    percent: percent, pace: pace, color: color)
+                            .modifier(DisclosureFade())
+                    }
                 }
-                Text(window.usageValueLabel)
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(minWidth: 64, alignment: .trailing)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .monospacedDigit()
-            if let progress {
-                UsageMeterBar(progress: progress, color: levelColor, height: 5)
-                    .help("\(Int(((1 - progress) * 100).rounded()))% left")
-                    .accessibilityHidden(true)
+            } else {
+                reading(now: now, pace: pace)
             }
         }
+    }
+
+    private func reading(now: Date, pace: UsagePace?) -> some View {
+        let percent = window.hasReset(at: now) ? nil : window.percentUsed
+        let level = SideBarTheme.level(percent, normal: color)
+        let warning = pace?.runsOutAt != nil || percent == 100
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 5) {
+                Text(window.label).font(SideBarTheme.label)
+                if isInteractive && pace != nil && (hovering || expanded) {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(SideBarTheme.caption).foregroundStyle(.secondary).accessibilityHidden(true)
+                }
+                Spacer(minLength: 4)
+                Text(window.valueLabel(at: now)).font(SideBarTheme.body.weight(.semibold))
+            }
+            QuotaMeter(percent: percent ?? 0, elapsed: pace?.elapsed, color: level)
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                if let countdown = window.countdown(at: now), let reset = window.resetDate {
+                    Text(countdown).help(UsageDuration.moment(reset, now: now, exact: true))
+                }
+                Spacer(minLength: 0)
+                if let forecast = window.forecastLabel(now: now) {
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        if warning { Image(systemName: "exclamationmark.triangle.fill").accessibilityHidden(true) }
+                        Text(forecast).multilineTextAlignment(.trailing)
+                    }
+                    .foregroundStyle(warning ? SideBarTheme.level(percent, normal: SideBarTheme.warning) : Color.secondary)
+                    .help(window.forecastDetail(now: now) ?? forecast)
+                }
+            }
+            .font(SideBarTheme.caption).foregroundStyle(.secondary)
+        }
+        .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .combine)
     }
-
 }
 
-@MainActor
-private struct ModelUsageSummaryView: View {
-    let snapshot: UsageSnapshot
-    let source: String
-    @State private var expanded = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+private struct QuotaMeter: View {
+    let percent: Double
+    let elapsed: Double?
+    let color: Color
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Divider()
-            Button {
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { expanded.toggle() }
-            } label: {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Local OMP · \(OMPModelUsageSource.lookbackLabel)")
-                            .fontWeight(.medium)
-                        Text(snapshot.modelTokenLine ?? "No account-linked model totals available.")
-                            .foregroundStyle(Color.primary.opacity(0.72))
-                    }
-                    Spacer(minLength: 0)
-                    if !snapshot.modelUsage.isEmpty {
-                        VStack(alignment: .trailing, spacing: 2) {
-                            Text(snapshot.modelCostLabel ?? "Unavailable")
-                                .font(.system(size: 13, weight: .semibold))
-                                .monospacedDigit()
-                            Text(snapshot.hasUnpricedModelUsage ? "Priced subtotal" : "Estimate")
-                                .foregroundStyle(Color.primary.opacity(0.72))
-                        }
-                        .fixedSize()
-                    }
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .rotationEffect(.degrees(expanded ? 90 : 0))
+        GeometryReader { geometry in
+            let width = geometry.size.width
+            let position = min(width - 1, max(1, (elapsed ?? 0) * width))
+            let track = SideBarTheme.track
+            Canvas { context, size in
+                var bars = context
+                if elapsed != nil {
+                    let gap = CGRect(x: position - 2.5, y: 0, width: 5, height: 10)
+                    bars.clip(to: Path(gap), options: .inverse)
                 }
-                .contentShape(Rectangle())
+                let bounds = CGRect(x: 0, y: 2, width: size.width, height: 6)
+                bars.fill(Capsule().path(in: bounds), with: .color(track))
+                let fill = CGRect(x: 0, y: 2, width: size.width * percent / 100, height: 6)
+                bars.fill(Capsule().path(in: fill), with: .color(color))
+                if elapsed != nil {
+                    let tick = CGRect(x: position - 1, y: 0, width: 2, height: 10)
+                    context.fill(Capsule().path(in: tick), with: .color(.primary.opacity(0.6)))
+                }
             }
-            .buttonStyle(.plain)
-            .help(expanded ? "Hide model details" : "Show model details and pricing")
-            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
-            .accessibilityHint("Toggle model details and pricing")
-            if expanded { details }
+            .overlay(alignment: .leading) {
+                if let elapsed {
+                    let hint = "\(Int((elapsed * 100).rounded()))% of this window has passed"
+                    Color.clear.frame(width: 14).contentShape(Rectangle())
+                        .help(hint).accessibilityElement().accessibilityLabel(hint)
+                        .offset(x: position - 7)
+                }
+            }
         }
-        .font(.system(size: 11))
+        .frame(height: 10)
+    }
+}
+
+private struct SavedResetLine: View {
+    let saved: SavedResets
+    let includeTime: Bool
+
+    var body: some View {
+        TimelineView(.everyMinute) { context in
+            let remaining = saved.expiresAt?.timeIntervalSince(context.date) ?? .infinity
+            if remaining > 0 {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Image(systemName: "arrow.counterclockwise").accessibilityHidden(true)
+                    Text(saved.readyLabel)
+                    Spacer(minLength: 0)
+                    if let expiry = saved.expiryLabel(at: context.date, includeTime: includeTime) {
+                        Text(expiry).multilineTextAlignment(.trailing)
+                            .foregroundStyle(remaining <= 48 * 3600 ? SideBarTheme.warning : Color.secondary)
+                    }
+                }
+                .font(SideBarTheme.caption)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+private struct DisclosureFade: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var visible = false
+
+    func body(content: Content) -> some View {
+        content.opacity(visible || reduceMotion ? 1 : 0)
+            .onAppear { withAnimation(.snappy(duration: 0.2)) { visible = true } }
+    }
+}
+
+private struct AccountUsage: View {
+    let report: LocalUsageReport
+    let provider: Provider
+    let showInsights: () -> Void
+    @State private var expanded = false
+
+    var body: some View {
+        let totals = report.totals()
+        HoverButton(action: { expanded.toggle() }) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Used on this Mac").font(SideBarTheme.label)
+                    Text("\(totals.tokenLabel) in 30 days").font(SideBarTheme.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+                VStack(alignment: .trailing, spacing: 5) {
+                    CostLabel(label: totals.costLabel ?? "No price").font(SideBarTheme.figure(15))
+                    if totals.costLabel != nil {
+                        Text("at API prices").font(SideBarTheme.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Image(systemName: expanded ? "chevron.down" : "chevron.right").accessibilityHidden(true)
+            }
+            .padding(5)
+        }
+        .padding(-5)
+        .accessibilityHint(expanded ? "Hide model usage" : "Show model usage")
+        if expanded {
+            details.modifier(DisclosureFade())
+        }
     }
 
     private var details: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            Text("Token counts include cached input.")
-                .foregroundStyle(.secondary)
-            ForEach(snapshot.modelUsage) { usage in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(usage.modelID)
-                            .fontWeight(.semibold)
-                            .help(usage.modelID)
-                            .foregroundStyle(SideBarTheme.primaryText)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text("\(usage.requestCount) \(usage.requestCount == 1 ? "request" : "requests")")
-                            .foregroundStyle(.secondary)
+        let models = report.totals(by: \.model).sorted {
+            $0.value.cost == $1.value.cost ? $0.key < $1.key : $0.value.cost > $1.value.cost
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            DailyBars(report: report, provider: provider)
+            ForEach(models.prefix(6), id: \.key) { name, totals in
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text(name).font(SideBarTheme.label).lineLimit(1).truncationMode(.middle).help(name)
+                        Spacer(minLength: 4)
+                        CostLabel(label: totals.costLabel ?? "No price").fixedSize()
                     }
-                    Spacer(minLength: 4)
-                    VStack(alignment: .trailing, spacing: 2) {
-                        Text(UsageNumberFormatter.compactTokenString(usage.totalTokens).map { "\($0) tokens" } ?? "Tokens unavailable")
-                            .foregroundStyle(SideBarTheme.secondaryText)
-                            .monospacedDigit()
-                        if let cost = usage.estimatedCost,
-                           let formatted = UsageNumberFormatter.currencyString(cost) {
-                            Text("≈ \(formatted)")
-                                .foregroundStyle(.primary)
-                                .monospacedDigit()
-                        } else {
-                            Text("Cost unavailable")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    Text("\(totals.requests.formatted()) \(totals.requests == 1 ? "request" : "requests") · \(totals.tokenLabel)")
+                        .font(SideBarTheme.caption).foregroundStyle(.secondary)
                 }
             }
-
-            if snapshot.hasUnpricedModelUsage {
-                Text("Subtotal excludes models without published rates or usable token/speed data.")
-                    .foregroundStyle(Color.primary.opacity(0.72))
-                    .fixedSize(horizontal: false, vertical: true)
+            if models.count > 6 {
+                Button("Show All in Insights", action: showInsights).buttonStyle(.link)
             }
-            if snapshot.unattributedModelRequestCount > 0 {
-                Text("\(snapshot.unattributedModelRequestCount) provider-wide records excluded; account ownership is unknown.")
-                    .foregroundStyle(Color.primary.opacity(0.72))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let pricing = snapshot.modelPricing {
-                Link(pricing.rateLinkTitle, destination: pricing.sourceURL)
-                Text(pricing.assumptions + " Partial local OMP history, not your subscription bill.")
-                    .foregroundStyle(Color.primary.opacity(0.72))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Text(source)
-                .foregroundStyle(.secondary)
-        }
-        .accessibilityElement(children: .contain)
-    }
-
-}
-
-@MainActor
-private struct StatusMessage: View {
-    let icon: String
-    let title: String
-    let detail: String
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: icon)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(SideBarTheme.secondaryText)
-                .frame(width: 18)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(SideBarTheme.body.weight(.semibold))
-                    .foregroundStyle(SideBarTheme.primaryText)
-                Text(detail)
-                    .font(.system(size: 11))
-                    .foregroundStyle(SideBarTheme.secondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
+            Text("What this would cost at published API prices, not your bill.")
+                .font(SideBarTheme.caption).foregroundStyle(.secondary)
+            if let catalog = ModelPricingCatalog(provider: provider) {
+                Link(catalog.rateLinkTitle, destination: catalog.sourceURL).font(SideBarTheme.caption)
             }
         }
-        .accessibilityElement(children: .combine)
     }
 }

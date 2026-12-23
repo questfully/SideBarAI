@@ -1,28 +1,30 @@
 import Foundation
 
 enum DefaultUsageAdapters {
-    static func makeCodex(
-        ompUsageSource: OMPUsageSource
-    ) async throws -> [any UsageProviderAdapter] {
-        try await ompUsageSource.codexAccounts().map {
-            CodexUsageAdapter(account: $0, ompUsageSource: ompUsageSource)
+    /// `fixed` adapters exist for the whole run; `discover` lists OMP's accounts on every refresh,
+    /// leaving out Claude accounts a Claude Code login already covers.
+    static func make() -> (fixed: [any UsageProviderAdapter], discover: @Sendable () async throws -> [any UsageProviderAdapter]) {
+        let omp = OMPUsageSource()
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let claude = ClaudeUsageAdapter.discoverConfigDirectories(homeDirectoryURL: home).map {
+            ClaudeUsageAdapter(configDirectory: $0, omp: omp)
         }
+        return (
+            fixed: claude + [AntigravityUsageAdapter()],
+            discover: { try await ompAdapters(omp, claudeLogins: claude.compactMap { $0.login() }) }
+        )
     }
 
-    static func makeNonCodex(
-        credentials: LocalCredentialReader = LocalCredentialReader(),
-        http: UsageHTTPClient,
-        ompUsageSource: OMPUsageSource
-    ) -> [any UsageProviderAdapter] {
-        let claude = ClaudeUsageAdapter.discoverConfigDirectories(homeDirectoryURL: credentials.homeDirectoryURL).map {
-            ClaudeUsageAdapter(
-                http: http,
-                credentials: credentials,
-                configDirectory: $0,
-                // OMP's Anthropic model usage is not per login; attach it once to avoid double counting.
-                ompUsageSource: $0 == ClaudeUsageAdapter.defaultConfigDirectory ? ompUsageSource : nil
-            )
-        }
-        return claude + [AntigravityUsageAdapter()]
+    static func ompAdapters(
+        _ omp: OMPUsageSource,
+        claudeLogins: [ClaudeLogin]
+    ) async throws -> [any UsageProviderAdapter] {
+        try await omp.accounts()
+            .filter { account in
+                account.provider != .claude || !claudeLogins.contains {
+                    $0.accountID == account.identity.accountID && $0.organizationID == account.identity.organizationID
+                }
+            }
+            .map { OMPUsageAdapter(account: $0, omp: omp) }
     }
 }

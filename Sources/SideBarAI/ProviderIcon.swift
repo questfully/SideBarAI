@@ -38,25 +38,21 @@ struct ProviderIcon: View {
         return .module
     }()
 
+    /// Loaded once: views ask for these on every body evaluation.
+    private static let brandMarks: [Provider: NSImage] = {
+        let assetNames: [Provider: String] = [.claude: "claude", .chatgpt: "openai"]
+        return assetNames.compactMapValues { name in
+            guard let url = resourceBundle.url(forResource: name, withExtension: "svg"),
+                  let image = NSImage(contentsOf: url) else {
+                return nil
+            }
+            image.isTemplate = true
+            return image
+        }
+    }()
+
     /// Template brand mark for the provider, or nil when only an SF Symbol exists.
     static func templateImage(for provider: Provider) -> NSImage? {
-        guard let assetName = assetName(for: provider),
-              let url = Self.resourceBundle.url(forResource: assetName, withExtension: "svg"),
-              let image = NSImage(contentsOf: url) else {
-            return nil
-        }
-        image.isTemplate = true
-        return image
-    }
-
-    private static func assetName(for provider: Provider) -> String? {
-        switch provider {
-        case .claude:
-            "claude"
-        case .chatgpt:
-            "openai"
-        case .antigravity:
-            nil
-        }
+        brandMarks[provider]
     }
 }

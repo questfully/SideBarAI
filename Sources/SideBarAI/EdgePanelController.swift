@@ -1,13 +1,6 @@
 import AppKit
-import SwiftUI
-import Foundation
 import Observation
-
-private final class PointerMonitorState: @unchecked Sendable {
-    var localEventMonitor: Any?
-    var globalEventMonitor: Any?
-    var collapseTask: Task<Void, Never>?
-}
+import SwiftUI
 
 enum SidebarFramePlacement {
     static func isAttached(
@@ -19,12 +12,20 @@ enum SidebarFramePlacement {
         edgeDistance(for: frame, to: visibleFrame, edge: edge) <= threshold
     }
 
+    /// `current` is the edge the panel was attached to before it was dragged.
     static func nearestEdge(
         for frame: CGRect,
         to visibleFrame: CGRect,
-        threshold: CGFloat
+        threshold: CGFloat,
+        current: SidebarEdge? = nil
     ) -> SidebarEdge? {
-        guard let edge = SidebarEdge.allCases.min(by: { first, second in
+        // A panel about as long as the screen is always near both ends, so those say nothing about where it was dropped.
+        let fillsWidth = visibleFrame.width - frame.width < threshold * 2
+        let fillsHeight = visibleFrame.height - frame.height < threshold * 2
+        let candidates = SidebarEdge.allCases.filter {
+            $0 == current || !($0.isHorizontal ? fillsHeight : fillsWidth)
+        }
+        guard let edge = candidates.min(by: { first, second in
             edgeDistance(for: frame, to: visibleFrame, edge: first)
                 < edgeDistance(for: frame, to: visibleFrame, edge: second)
         }),
@@ -85,6 +86,7 @@ enum SidebarFramePlacement {
         result.origin.y = min(max(result.origin.y, visibleFrame.minY), maximumY)
         return result
     }
+
     static func nearestVisibleFrame(
         to frame: CGRect,
         among visibleFrames: [CGRect]
@@ -94,13 +96,67 @@ enum SidebarFramePlacement {
             .min { distanceSquared(from: frame, to: $0) < distanceSquared(from: frame, to: $1) }
     }
 
-    static func alongEdgePosition(for frame: CGRect, edge: SidebarEdge) -> CGFloat {
-        switch edge {
-        case .left, .right:
-            frame.origin.y
-        case .top, .bottom:
-            frame.origin.x
+    /// Index of the display the rail belongs on: the saved one while it is connected, otherwise the main one.
+    static func displayIndex(for saved: RailPosition?, among displays: [String]) -> Int? {
+        displays.firstIndex { $0 == saved?.display } ?? displays.indices.first
+    }
+
+    /// How far along the edge a point lies: 0 = left or bottom, 1 = right or top.
+    static func fraction(of center: CGPoint, along edge: SidebarEdge, in visibleFrame: CGRect) -> CGFloat {
+        let fraction = edge.isHorizontal
+            ? (center.x - visibleFrame.minX) / visibleFrame.width
+            : (center.y - visibleFrame.minY) / visibleFrame.height
+        return fraction.isFinite ? min(max(fraction, 0), 1) : 0.5
+    }
+
+    /// Attached to the edge, centred on the fraction as far as the screen allows.
+    static func attachedFrame(
+        size: CGSize,
+        centeredAt fraction: CGFloat,
+        along edge: SidebarEdge,
+        in visibleFrame: CGRect
+    ) -> CGRect {
+        attachedFrame(
+            .zero,
+            size: size,
+            to: visibleFrame,
+            edge: edge,
+            preservingPosition: edge.isHorizontal
+                ? visibleFrame.minX + visibleFrame.width * fraction - size.width / 2
+                : visibleFrame.minY + visibleFrame.height * fraction - size.height / 2
+        )
+    }
+
+    static func panelSize(
+        for mode: SidebarModel.Mode,
+        metrics: RailMetrics,
+        dashboardHeight: CGFloat,
+        in visibleFrame: CGRect
+    ) -> CGSize {
+        var size: CGSize
+        switch mode {
+        case .tucked:
+            size = metrics.size
+            if metrics.isHorizontal {
+                size.height = RailMetrics.tuckedThickness
+            } else {
+                size.width = RailMetrics.tuckedThickness
+            }
+        case .rail:
+            size = metrics.size
+        case .dashboard:
+            let wanted = dashboardHeight > 0 ? ceil(dashboardHeight) : 560
+            size = CGSize(width: RailMetrics.dashboardWidth, height: min(max(wanted, 240), visibleFrame.height - 24))
         }
+        return CGSize(width: min(size.width, visibleFrame.width), height: min(size.height, visibleFrame.height))
+    }
+
+    /// The same panel with a new height. The header stays where it is, except on the bottom edge.
+    static func resized(_ frame: CGRect, height: CGFloat, keepingBottom: Bool, in visibleFrame: CGRect) -> CGRect {
+        var result = frame
+        result.size.height = height
+        if !keepingBottom { result.origin.y = frame.maxY - height }
+        return clamped(result, to: visibleFrame)
     }
 
     static func peekOrigin(
@@ -178,6 +234,16 @@ enum SidebarFramePlacement {
         return peek.minY >= panel.maxY ? .bottom : .top
     }
 
+    /// Points at the tile, but never into the rounded corners of the bubble.
+    static func peekTail(peek: CGRect, tile: CGRect) -> PeekTail {
+        let edge = peekTailEdge(peek: peek, panel: tile)
+        let isBesideTile = edge == .leading || edge == .trailing
+        let length = max(isBesideTile ? peek.height : peek.width, 1)
+        let offset = isBesideTile ? peek.maxY - tile.midY : tile.midX - peek.minX
+        let margin = min(28, length / 2)
+        return PeekTail(edge: edge, position: min(max(offset, margin), length - margin) / length)
+    }
+
     private static func edgeDistance(
         for frame: CGRect,
         to visibleFrame: CGRect,
@@ -241,7 +307,6 @@ enum SidebarFramePlacement {
     }
 
     private static func verticalPeekOrigin(
-
         for frame: CGRect,
         peekSize: CGSize,
         visibleFrame: CGRect,
@@ -288,113 +353,95 @@ struct PanelLifecycleState: Equatable {
     }
 }
 
+/// Places the sidebar and the peek bubble, and decides what the sidebar shows.
 @MainActor
 final class EdgePanelController: NSObject, NSWindowDelegate {
     private enum Metrics {
-        static let collapsedWidth: CGFloat = 64
         static let peekWidth: CGFloat = 300
-        static let expandedWidth: CGFloat = 368
         static let peekGap: CGFloat = 10
         static let attachmentThreshold: CGFloat = 72
-        // Rail padding (20), handle (22), scroll padding (12), gap (6), button (30).
-        static let compactBaseHeight: CGFloat = 90
-        static let compactProviderHeight: CGFloat = 62
-        static let compactProviderSpacing: CGFloat = 8
-        static let minimumCompactHeight: CGFloat = 140
-        // Slim rail: padding (16), handle (18), scroll padding (10), gap (6), button (24).
-        static let slimCollapsedWidth: CGFloat = 44
-        static let slimBaseHeight: CGFloat = 74
-        static let slimProviderHeight: CGFloat = 46
-        static let slimProviderSpacing: CGFloat = 6
-        static let minimumSlimHeight: CGFloat = 120
-        static let peekHeight: CGFloat = 384
-        static let peekMaximumHeight: CGFloat = 520
-        static let expandedHeight: CGFloat = 640
+        /// Less than this is a click on the grip, not a move.
+        static let dragThreshold: CGFloat = 3
     }
 
+    private static let pointerEvents: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown]
+
     private let store: UsageStore
+    private let settings: AppSettings
+    private let model: SidebarModel
     private let panel: EdgePanel
     private let peekPanel: EdgePanel
-    private let onOpenSettings: () -> Void
-    private var hostingView: NSHostingView<SideBarRootView>? = nil
+    private let hostingView: NSHostingView<SidebarRootView>
+    private var peekHost: NSHostingController<PeekView>?
+
+    /// What the panel shows or is on its way to; `model.mode` follows once an exit has finished.
+    /// `.tucked` also stands for a hidden panel.
+    private var target = SidebarModel.Mode.tucked {
+        didSet { updateGlobalPointerMonitor() }
+    }
+    /// Makes the end of an outdated exit do nothing.
+    private var generation = 0
     private var lifecycleState = PanelLifecycleState() {
         didSet { updateGlobalPointerMonitor() }
     }
-    private(set) var isExpanded = false {
+    private var peekedRecordID: String? {
         didSet { updateGlobalPointerMonitor() }
     }
-    private(set) var isPeeking = false {
+    private var autoHide: Bool {
         didSet { updateGlobalPointerMonitor() }
     }
-    /// Auto-collapse arms only after the pointer reaches the expanded panel, so expanding from
-    /// the menu or at startup is not undone by the next mouse move elsewhere.
-    private var pointerEnteredExpandedPanel = false
-    /// Side of the peek bubble that points at the rail.
-    private var peekTailEdge: Edge = .trailing
-    private(set) var isDetached = false
-    private(set) var attachment: SidebarEdge
-    private var peekedRecordID: String?
-    /// Height that fits the current peek content; falls back to the design maximum.
-    private var peekHeight: CGFloat = Metrics.peekHeight
+    /// Centre of a panel that is not attached to an edge; an attached one follows `settings.railPosition`.
+    private var detachedCenter: CGPoint? {
+        didSet {
+            model.isDetached = detachedCenter != nil
+            updateGlobalPointerMonitor()
+        }
+    }
+
+    /// Closing arms only after the pointer reaches the dashboard, so opening it from the menu or at startup is not
+    /// undone by the next mouse move elsewhere.
+    private var pointerWasInside = false
+    private var pendingPeekID: String?
+    private var peekPointer = CGPoint.zero
+    private var openedAt = Date.distantPast
+    private var dragOrigin: CGPoint?
     private var isPositioningPanel = false
-    private var hasPositionedPanel = false
 
-    private var isDraggingPanel: Bool {
-        lifecycleState.isDragging
-    }
+    private var peekTask: Task<Void, Never>?
+    private var collapseTask: Task<Void, Never>?
+    private var localEventMonitor: Any?
+    private var globalEventMonitor: Any?
 
-    private var isShuttingDown: Bool {
-        lifecycleState.isShutdown
-    }
-
-    private nonisolated let pointerMonitorState = PointerMonitorState()
-
-    init(store: UsageStore, onOpenSettings: @escaping () -> Void) {
-        let initialFrame = NSRect(
-            x: 0,
-            y: 0,
-            width: Metrics.collapsedWidth,
-            height: Metrics.minimumCompactHeight
-        )
-        let panel = EdgePanel(
-            contentRect: initialFrame,
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        let peekPanel = EdgePanel(
-            contentRect: NSRect(
-                x: 0,
-                y: 0,
-                width: Metrics.peekWidth,
-                height: Metrics.peekHeight
-            ),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-
+    init(store: UsageStore, showSettings: @escaping () -> Void, showInsights: @escaping () -> Void) {
+        let settings = store.settings
+        let model = SidebarModel(edge: settings.edge)
         self.store = store
-        self.panel = panel
-        self.peekPanel = peekPanel
-        self.onOpenSettings = onOpenSettings
-        self.attachment = store.sidebarEdge
+        self.settings = settings
+        self.model = model
+        panel = EdgePanel(size: NSSize(width: 64, height: 140))
+        peekPanel = EdgePanel(size: NSSize(width: Metrics.peekWidth, height: 240))
+        hostingView = NSHostingView(rootView: SidebarRootView(store: store, model: model))
+        autoHide = settings.autoHide
         super.init()
 
-        configure(panel)
-        configure(peekPanel)
-        panel.delegate = self
-        panel.isMovableByWindowBackground = true
-
-        let contentView = NSView(frame: NSRect(origin: .zero, size: initialFrame.size))
-        contentView.autoresizingMask = [.width, .height]
-
-        let hostingView = NSHostingView(rootView: makeRootView())
-        self.hostingView = hostingView
+        let contentView = PointerTrackingView(frame: NSRect(origin: .zero, size: panel.frame.size))
+        contentView.onCrossing = { [weak self] in self?.pointerMoved() }
+        // The controller decides the size, not the content.
+        hostingView.sizingOptions = []
         hostingView.frame = contentView.bounds
         hostingView.autoresizingMask = [.width, .height]
         contentView.addSubview(hostingView)
         panel.contentView = contentView
+        panel.delegate = self
+        panel.isMovableByWindowBackground = true
+        panel.onEscape = { [weak self] in self?.close() }
+
+        model.open = { [weak self] recordID in self?.open(recordID) }
+        model.close = { [weak self] in self?.close() }
+        model.hide = { [weak self] in self?.hide() }
+        model.peek = { [weak self] recordID, isHovering in self?.hoverTile(recordID, isHovering: isHovering) }
+        model.showSettings = showSettings
+        model.showInsights = showInsights
 
         NotificationCenter.default.addObserver(
             self,
@@ -402,45 +449,42 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil
         )
-
-        installPointerMonitors()
-        observeStoreChanges()
-    }
-
-    deinit {
-        NotificationCenter.default.removeObserver(self)
-        if let localEventMonitor = pointerMonitorState.localEventMonitor {
-            NSEvent.removeMonitor(localEventMonitor)
+        // AppKit delivers monitor events on the main thread.
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: Self.pointerEvents) { [weak self] event in
+            let isMouseUp = event.type == .leftMouseUp
+            MainActor.assumeIsolated { self?.handlePointerEvent(isMouseUp: isMouseUp) }
+            return event
         }
-        if let globalEventMonitor = pointerMonitorState.globalEventMonitor {
-            NSEvent.removeMonitor(globalEventMonitor)
-        }
-        pointerMonitorState.collapseTask?.cancel()
+        observeChanges()
     }
 
     func shutdown() {
         lifecycleState.shutdown()
-        cancelPendingCollapse()
-        removePointerMonitors()
+        hide()
+        if let localEventMonitor { NSEvent.removeMonitor(localEventMonitor) }
+        localEventMonitor = nil
         NotificationCenter.default.removeObserver(self)
-        peekPanel.orderOut(nil)
     }
 
-    var isVisible: Bool {
-        panel.isVisible
-    }
+    var isVisible: Bool { panel.isVisible }
+
+    var isExpanded: Bool { target == .dashboard }
+
+    /// nil while the panel floats free.
+    var attachedEdge: SidebarEdge? { model.isDetached ? nil : model.edge }
 
     func show() {
-        guard !isShuttingDown else { return }
-        dismissPeek()
-        reposition()
-        panel.orderFrontRegardless()
+        guard !lifecycleState.isShutdown, !panel.isVisible else { return }
+        present(restingMode)
     }
 
     func hide() {
         lifecycleState.resetForHide()
-        cancelPendingCollapse()
+        cancelCollapse()
         dismissPeek()
+        generation &+= 1
+        target = .tucked
+        panel.acceptsKey = false
         panel.orderOut(nil)
     }
 
@@ -452,90 +496,222 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    func toggleExpanded() {
-        setExpanded(!isExpanded)
+    /// Shows the sidebar if needed. Only `withKeyboard` takes the keyboard from the app in use.
+    func open(_ recordID: String? = nil, withKeyboard: Bool = false) {
+        guard !lifecycleState.isShutdown, !lifecycleState.isDragging else { return }
+        cancelCollapse()
+        dismissPeek()
+        if let recordID { model.focusedRecordID = recordID }
+        if target != .dashboard {
+            pointerWasInside = false
+            openedAt = Date()
+        }
+        if panel.isVisible {
+            transition(to: .dashboard)
+        } else {
+            present(.dashboard)
+        }
+        if withKeyboard {
+            panel.acceptsKey = true
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(hostingView)
+        }
     }
 
-    func attachToEdge(_ edge: SidebarEdge = .right) {
-        let wasVisible = panel.isVisible
-        cancelPendingCollapse()
+    func close() {
+        guard target == .dashboard else { return }
+        cancelCollapse()
+        transition(to: restingMode)
+    }
+
+    func toggleDashboard() {
+        if isExpanded {
+            close()
+        } else {
+            open(withKeyboard: true)
+        }
+    }
+
+    func attach(to edge: SidebarEdge) {
+        cancelCollapse()
         dismissPeek()
         lifecycleState.finishDragging()
-        store.setSidebarEdge(edge)
-        setAttachment(edge)
-        setDetached(false)
-        reposition()
-        if wasVisible {
-            panel.orderFrontRegardless()
+        if let center = detachedCenter {
+            savePosition(center: center, along: edge)
+            detachedCenter = nil
         }
+        settings.edge = edge
+        model.edge = edge
+        layout()
+        settle()
     }
 
-    func setExpanded(_ expanded: Bool) {
-        if expanded {
-            dismissPeek()
-        }
-
-        pointerEnteredExpandedPanel = false
-        guard isExpanded != expanded else {
-            reposition()
-            return
-        }
-
-        isExpanded = expanded
-        if !expanded {
-            cancelPendingCollapse()
-        }
-        reposition()
+    /// What the sidebar shows while nobody uses it.
+    private var restingMode: SidebarModel.Mode {
+        guard autoHide, !model.isDetached else { return .rail }
+        let isPointerOnRail = panel.isVisible && (frame(for: .rail)?.contains(NSEvent.mouseLocation) ?? false)
+        return isPointerOnRail ? .rail : .tucked
     }
 
-    func setPeeking(recordID: String?, hovering: Bool) {
-        guard !isExpanded else { return }
-
-        if hovering, let recordID {
-            cancelPendingCollapse()
-            peekedRecordID = recordID
-            isPeeking = true
-            updatePeekPanelContent()
-            return
-        }
-
-        guard recordID == nil || recordID == peekedRecordID else { return }
-        scheduleCollapse()
+    private func settle() {
+        if target != .dashboard { transition(to: restingMode) }
     }
 
-    private func makeRootView() -> SideBarRootView {
-        SideBarRootView(
-            store: store,
-            onOpenSettings: onOpenSettings,
-            isDetached: isDetached,
-            attachment: attachment,
-            onExpandedChange: { [weak self] expanded in
-                Task { @MainActor [weak self] in
-                    self?.setExpanded(expanded)
-                }
-            },
-            onPeekChange: { [weak self] recordID, hovering in
-                Task { @MainActor [weak self] in
-                    self?.setPeeking(recordID: recordID, hovering: hovering)
-                }
+    private func transition(to mode: SidebarModel.Mode) {
+        guard panel.isVisible, target != mode else { return }
+        target = mode
+        if mode == model.mode {
+            // Its exit was still running: turn it around.
+            generation &+= 1
+            withAnimation(entrance) { model.isPresented = true }
+        } else if mode == .dashboard || model.mode == .tucked {
+            present(mode)
+        } else {
+            generation &+= 1
+            let current = generation
+            withAnimation(exit) {
+                model.isPresented = false
+            } completion: { [weak self] in
+                guard let self, self.generation == current else { return }
+                self.present(mode)
             }
+        }
+    }
+
+    private func present(_ mode: SidebarModel.Mode) {
+        generation &+= 1
+        target = mode
+        model.isPresented = false
+        model.mode = mode
+        layout()
+        // Draws the hidden state at the final size, so the animation has somewhere to start.
+        hostingView.needsLayout = true
+        hostingView.layoutSubtreeIfNeeded()
+        if mode != .dashboard, panel.acceptsKey {
+            panel.acceptsKey = false
+            // Only leaving the screen gives the keyboard back to the app in use.
+            panel.orderOut(nil)
+        }
+        panel.orderFrontRegardless()
+        withAnimation(entrance) { model.isPresented = true }
+    }
+
+    private var entrance: Animation { reducesMotion ? .linear(duration: 0.15) : .snappy(duration: 0.2) }
+
+    private var exit: Animation { reducesMotion ? .linear(duration: 0.15) : .snappy(duration: 0.14) }
+
+    private var reducesMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    private func observeChanges() {
+        guard !lifecycleState.isShutdown else { return }
+        withObservationTracking {
+            _ = store.readings
+            _ = store.history
+            _ = settings.edge
+            _ = settings.slimRail
+            _ = settings.autoHide
+            _ = model.dashboardHeight
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.applyChanges()
+                self?.observeChanges()
+            }
+        }
+    }
+
+    private func applyChanges() {
+        guard !lifecycleState.isShutdown else { return }
+        if model.edge != settings.edge { attach(to: settings.edge) }
+        if model.mode == .dashboard {
+            fitDashboard()
+        } else {
+            layout()
+        }
+        if autoHide != settings.autoHide {
+            autoHide = settings.autoHide
+            settle()
+        }
+        updatePeek()
+    }
+
+    @objc
+    private func screenParametersDidChange(_ notification: Notification) {
+        layout()
+        updatePeek()
+    }
+
+    private var metrics: RailMetrics {
+        RailMetrics(isSlim: settings.slimRail, isHorizontal: model.edge.isHorizontal, tiles: store.readings.count)
+    }
+
+    private var screen: NSScreen? {
+        let screens = NSScreen.screens
+        if let detachedCenter { return Self.screen(nearestTo: detachedCenter) }
+        return SidebarFramePlacement.displayIndex(for: settings.railPosition, among: screens.map(\.displayID))
+            .map { screens[$0] }
+    }
+
+    private static func screen(nearestTo point: CGPoint) -> NSScreen? {
+        let nearest = SidebarFramePlacement.nearestVisibleFrame(
+            to: CGRect(origin: point, size: .zero),
+            among: NSScreen.screens.map(\.visibleFrame)
+        )
+        return NSScreen.screens.first { $0.visibleFrame == nearest }
+    }
+
+    private func savePosition(center: CGPoint, along edge: SidebarEdge) {
+        guard let screen = Self.screen(nearestTo: center) else { return }
+        let fraction = SidebarFramePlacement.fraction(of: center, along: edge, in: screen.visibleFrame)
+        settings.railPosition = RailPosition(display: screen.displayID, fraction: Double(fraction))
+    }
+
+    private func frame(for mode: SidebarModel.Mode) -> CGRect? {
+        guard let visibleFrame = screen?.visibleFrame, !visibleFrame.isEmpty else { return nil }
+        let size = SidebarFramePlacement.panelSize(
+            for: mode, metrics: metrics, dashboardHeight: model.dashboardHeight, in: visibleFrame
+        )
+        if let detachedCenter {
+            let origin = CGPoint(x: detachedCenter.x - size.width / 2, y: detachedCenter.y - size.height / 2)
+            return SidebarFramePlacement.clamped(CGRect(origin: origin, size: size), to: visibleFrame)
+        }
+        return SidebarFramePlacement.attachedFrame(
+            size: size,
+            centeredAt: CGFloat(settings.railPosition?.fraction ?? 0.5),
+            along: model.edge,
+            in: visibleFrame
         )
     }
 
-    private func setAttachment(_ edge: SidebarEdge) {
-        guard attachment != edge else { return }
-        attachment = edge
-        hostingView?.rootView = makeRootView()
+    private func layout() {
+        guard !lifecycleState.isDragging, !lifecycleState.isShutdown, let frame = frame(for: model.mode) else { return }
+        setPanelFrame(frame)
     }
 
-    private func setDetached(_ detached: Bool) {
-        guard isDetached != detached else { return }
-        isDetached = detached
-        hostingView?.rootView = makeRootView()
+    private func fitDashboard() {
+        guard target == .dashboard, !lifecycleState.isDragging,
+              let visibleFrame = screen?.visibleFrame,
+              let height = frame(for: .dashboard)?.height,
+              abs(height - panel.frame.height) >= 1 else { return }
+        // The first measurement belongs to the opening; later ones come from the user or new data.
+        guard Date().timeIntervalSince(openedAt) > 0.3 else {
+            layout()
+            return
+        }
+        setPanelFrame(SidebarFramePlacement.resized(
+            panel.frame, height: height, keepingBottom: attachedEdge == .bottom, in: visibleFrame
+        ))
     }
 
+    private func setPanelFrame(_ frame: NSRect) {
+        guard frame != panel.frame else { return }
+        isPositioningPanel = true
+        defer { isPositioningPanel = false }
+        panel.setFrame(frame, display: true)
+    }
+
+    /// Called by the grip in the rail and the dashboard.
     func dragPanel(with event: NSEvent) {
-        guard !isShuttingDown else { return }
+        guard !lifecycleState.isShutdown else { return }
         beginPanelDrag()
         defer { finishPanelDrag() }
         let initialOrigin = panel.frame.origin
@@ -558,65 +734,43 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
     }
 
     private func beginPanelDrag() {
-        guard !isDraggingPanel, !isShuttingDown else { return }
+        guard !lifecycleState.isDragging, !lifecycleState.isShutdown else { return }
+        // Keeps what is under the pointer if it was just leaving.
+        transition(to: model.mode)
         lifecycleState.beginDragging()
-        cancelPendingCollapse()
+        dragOrigin = panel.frame.origin
+        cancelCollapse()
         dismissPeek()
     }
 
     private func finishPanelDrag() {
-        guard isDraggingPanel else { return }
+        guard lifecycleState.isDragging else { return }
         lifecycleState.finishDragging()
-
-        guard let screen = screen(containing: panel.frame) ?? screen(nearestTo: panel.frame) else {
-            setDetached(true)
-            return
+        defer {
+            dragOrigin = nil
+            layout()
         }
 
-        let visibleFrame = screen.visibleFrame
+        let frame = panel.frame
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        if let dragOrigin,
+           hypot(frame.minX - dragOrigin.x, frame.minY - dragOrigin.y) < Metrics.dragThreshold { return }
+        guard let visibleFrame = Self.screen(nearestTo: center)?.visibleFrame else { return }
+
         guard let edge = SidebarFramePlacement.nearestEdge(
-            for: panel.frame,
+            for: frame,
             to: visibleFrame,
-            threshold: Metrics.attachmentThreshold
+            threshold: Metrics.attachmentThreshold,
+            current: attachedEdge
         ) else {
-            setDetached(true)
-            setPanelFrame(SidebarFramePlacement.clamped(panel.frame, to: visibleFrame))
+            let clamped = SidebarFramePlacement.clamped(frame, to: visibleFrame)
+            detachedCenter = CGPoint(x: clamped.midX, y: clamped.midY)
             return
         }
-
-        store.setSidebarEdge(edge)
-        setAttachment(edge)
-        setDetached(false)
-        attachPanel(
-            to: visibleFrame,
-            edge: edge,
-            preservingPosition: SidebarFramePlacement.alongEdgePosition(
-                for: panel.frame,
-                edge: edge
-            )
-        )
-    }
-
-    private func attachPanel(
-        to visibleFrame: NSRect,
-        edge: SidebarEdge,
-        preservingPosition: CGFloat? = nil
-    ) {
-        let panelFrame = SidebarFramePlacement.attachedFrame(
-            panel.frame,
-            size: size(for: visibleFrame.size),
-            to: visibleFrame,
-            edge: edge,
-            preservingPosition: preservingPosition
-        )
-        setPanelFrame(panelFrame)
-    }
-
-    private func setPanelFrame(_ frame: NSRect) {
-        isPositioningPanel = true
-        defer { isPositioningPanel = false }
-        panel.setFrame(frame, display: true)
-        hasPositionedPanel = true
+        savePosition(center: center, along: edge)
+        detachedCenter = nil
+        settings.edge = edge
+        model.edge = edge
     }
 
     // macOS also moves the panel itself (display unplugged, resolution change); only a move
@@ -624,363 +778,281 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
     private var isLeftMouseDown: Bool { NSEvent.pressedMouseButtons & 1 != 0 }
 
     func windowWillMove(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow,
-              window === panel,
-              !isPositioningPanel,
-              !isShuttingDown,
-              isLeftMouseDown else { return }
+        guard !isPositioningPanel, isLeftMouseDown else { return }
         beginPanelDrag()
     }
 
     func windowDidMove(_ notification: Notification) {
-        guard let window = notification.object as? NSWindow,
-              window === panel,
-              !isPositioningPanel,
-              !isShuttingDown else { return }
-        guard isDraggingPanel || isLeftMouseDown else {
-            reposition()
-            return
-        }
-        if !isDraggingPanel {
+        guard !isPositioningPanel, !lifecycleState.isDragging else { return }
+        if isLeftMouseDown {
             beginPanelDrag()
+        } else {
+            layout()
         }
-        cancelPendingCollapse()
-    }
-    private func configure(_ panel: EdgePanel) {
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = false
-        panel.isFloatingPanel = true
-        panel.level = .floating
-        panel.hidesOnDeactivate = false
-        panel.becomesKeyOnlyIfNeeded = true
-        panel.animationBehavior = .utilityWindow
-        panel.collectionBehavior = [
-            .canJoinAllSpaces,
-            .fullScreenAuxiliary,
-            .ignoresCycle
-        ]
     }
 
-    private func updatePeekPanelContent() {
-        guard let peekedRecordID,
-              let record = store.presentationRecords.first(where: { $0.id == peekedRecordID }) else {
+    private func hoverTile(_ recordID: String?, isHovering: Bool) {
+        guard isHovering, let recordID else {
+            if recordID == nil || recordID == pendingPeekID { cancelPendingPeek() }
+            if peekedRecordID != nil, recordID == nil || recordID == peekedRecordID { scheduleCollapse() }
+            return
+        }
+        guard target == .rail, !lifecycleState.isDragging else { return }
+        cancelCollapse()
+        cancelPendingPeek()
+        guard recordID != peekedRecordID else { return }
+        guard peekedRecordID == nil else {
+            showPeek(recordID)
+            return
+        }
+        pendingPeekID = recordID
+        peekTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled else { return }
+            self?.showPeek(recordID)
+        }
+    }
+
+    private func showPeek(_ recordID: String) {
+        cancelPendingPeek()
+        guard panel.isVisible, target == .rail, !lifecycleState.isDragging else { return }
+        peekedRecordID = recordID
+        peekPointer = NSEvent.mouseLocation
+        updatePeek()
+    }
+
+    private func updatePeek() {
+        guard let peekedRecordID else { return }
+        guard let index = store.readings.firstIndex(where: { $0.id == peekedRecordID }),
+              let rail = frame(for: .rail), let visibleFrame = screen?.visibleFrame else {
             dismissPeek()
             return
         }
 
-        let contentFrame = NSRect(origin: .zero, size: peekPanel.frame.size)
-        let contentView = NSView(frame: peekPanel.contentView?.bounds ?? contentFrame)
-        contentView.autoresizingMask = [.width, .height]
-
-        let rootView = PeekUsageView(
-            record: record,
-            tailEdge: peekTailEdge,
-            onExpand: { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.setExpanded(true)
-                }
-            },
-            onHoverChange: { [weak self] hovering in
-                Task { @MainActor [weak self] in
-                    self?.handlePeekHover(hovering)
-                }
+        let metrics = metrics
+        var tile = metrics.tileFrame(at: index, in: rail)
+        if metrics.length > max(rail.width, rail.height) {
+            // The tiles scroll, so only the pointer knows where this one is.
+            if metrics.isHorizontal {
+                tile.origin.x = peekPointer.x - tile.width / 2
+            } else {
+                tile.origin.y = peekPointer.y - tile.height / 2
             }
-        )
-        .environment(\.sideBarLiquidGlassEnabled, store.liquidGlassEnabled)
-        peekHeight = ceil(NSHostingController(rootView: rootView).sizeThatFits(
-            in: CGSize(width: Metrics.peekWidth, height: Metrics.peekMaximumHeight)
-        ).height)
-        let hostingView = NSHostingView(rootView: rootView)
-        hostingView.frame = contentView.bounds
-        hostingView.autoresizingMask = [.width, .height]
-        contentView.addSubview(hostingView)
-        peekPanel.contentView = contentView
+        }
 
-        reposition()
+        func bubble(height: CGFloat) -> CGRect {
+            SidebarFramePlacement.peekFrame(
+                for: tile,
+                peekSize: CGSize(width: min(Metrics.peekWidth, visibleFrame.width), height: height),
+                visibleFrame: visibleFrame,
+                // A free vertical rail takes whichever side has room.
+                edge: model.isDetached && !model.edge.isHorizontal ? nil : model.edge,
+                gap: Metrics.peekGap
+            )
+        }
+        func content(tail: PeekTail) -> PeekView {
+            PeekView(
+                store: store,
+                recordID: peekedRecordID,
+                tail: tail,
+                onOpen: { [weak self] in self?.open(peekedRecordID) },
+                onHover: { [weak self] isHovering in self?.hoverPeek(isHovering) }
+            )
+        }
+
+        // The side of the tail changes the height, but the height never changes the side.
+        let measured = content(tail: SidebarFramePlacement.peekTail(peek: bubble(height: 1), tile: tile))
+        let host = peekHost ?? makePeekHost(measured)
+        host.rootView = measured
+        let wanted = host.sizeThatFits(in: CGSize(width: Metrics.peekWidth, height: visibleFrame.height)).height
+        let frame = bubble(height: min(ceil(wanted), visibleFrame.height))
+        host.rootView = content(tail: SidebarFramePlacement.peekTail(peek: frame, tile: tile))
+        peekPanel.setFrame(frame, display: true)
         peekPanel.orderFrontRegardless()
     }
 
+    private func makePeekHost(_ content: PeekView) -> NSHostingController<PeekView> {
+        let host = NSHostingController(rootView: content)
+        host.sizingOptions = []
+        let contentView = NSView(frame: NSRect(origin: .zero, size: peekPanel.frame.size))
+        host.view.frame = contentView.bounds
+        host.view.autoresizingMask = [.width, .height]
+        contentView.addSubview(host.view)
+        peekPanel.contentView = contentView
+        peekHost = host
+        return host
+    }
+
+    private func hoverPeek(_ isHovering: Bool) {
+        guard peekedRecordID != nil else { return }
+        if isHovering {
+            cancelCollapse()
+        } else {
+            scheduleCollapse()
+        }
+    }
+
+    private func cancelPendingPeek() {
+        peekTask?.cancel()
+        peekTask = nil
+        pendingPeekID = nil
+    }
+
     private func dismissPeek() {
-        cancelPendingCollapse()
-        isPeeking = false
+        cancelPendingPeek()
+        guard peekedRecordID != nil else { return }
+        cancelCollapse()
         peekedRecordID = nil
         peekPanel.orderOut(nil)
     }
 
-    private func handlePeekHover(_ hovering: Bool) {
-        guard isPeeking else { return }
-        if hovering {
-            cancelPendingCollapse()
-        } else {
-            scheduleCollapse()
-        }
+    /// Whether the pointer leaving closes something: the dashboard, a peek, or a rail that hides itself.
+    private var canCollapse: Bool {
+        target == .dashboard || peekedRecordID != nil || (target == .rail && autoHide && !model.isDetached)
     }
 
-    private static let pointerEvents: NSEvent.EventTypeMask = [.mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown]
-
-    private func installPointerMonitors() {
-        // AppKit delivers monitor events on the main thread.
-        pointerMonitorState.localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: Self.pointerEvents) { [weak self] event in
-            let isMouseUp = event.type == .leftMouseUp
-            MainActor.assumeIsolated { self?.handlePointerEvent(isMouseUp: isMouseUp) }
-            return event
-        }
-        updateGlobalPointerMonitor()
-    }
-
-    /// Events in other apps only matter while something can collapse or a drag can end.
+    /// Events in other apps only matter while something can close or a drag can end.
     private func updateGlobalPointerMonitor() {
-        let needed = !isShuttingDown && (isExpanded || isPeeking || isDraggingPanel)
-        if needed, pointerMonitorState.globalEventMonitor == nil {
-            pointerMonitorState.globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: Self.pointerEvents) { [weak self] event in
+        let isNeeded = !lifecycleState.isShutdown && (canCollapse || lifecycleState.isDragging)
+        if isNeeded, globalEventMonitor == nil {
+            globalEventMonitor = NSEvent.addGlobalMonitorForEvents(matching: Self.pointerEvents) { [weak self] event in
                 let isMouseUp = event.type == .leftMouseUp
                 MainActor.assumeIsolated { self?.handlePointerEvent(isMouseUp: isMouseUp) }
             }
-        } else if !needed, let monitor = pointerMonitorState.globalEventMonitor {
+        } else if !isNeeded, let monitor = globalEventMonitor {
             NSEvent.removeMonitor(monitor)
-            pointerMonitorState.globalEventMonitor = nil
+            globalEventMonitor = nil
         }
     }
 
     private func handlePointerEvent(isMouseUp: Bool) {
-        guard !isShuttingDown else { return }
         if isMouseUp {
             finishPanelDrag()
         } else {
-            handlePointerActivity()
+            pointerMoved()
         }
     }
 
-    private func handlePointerActivity() {
-        guard !isDraggingPanel else { return }
-        if isExpanded {
-            let hitFrame = panel.frame.insetBy(dx: -8, dy: -8)
-            if hitFrame.contains(NSEvent.mouseLocation) {
-                pointerEnteredExpandedPanel = true
-                cancelPendingCollapse()
-            } else if pointerEnteredExpandedPanel, pointerMonitorState.collapseTask == nil {
-                scheduleCollapse()
-            }
+    private func pointerMoved() {
+        guard panel.isVisible, !lifecycleState.isDragging else { return }
+        if target == .tucked {
+            // A closing dashboard still covers more than the strip it is about to become.
+            let strip = frame(for: model.mode == .rail ? .rail : .tucked)
+            if strip?.insetBy(dx: -2, dy: -2).contains(NSEvent.mouseLocation) == true { transition(to: .rail) }
             return
         }
-
-        guard isPeeking else {
-            cancelPendingCollapse()
-            return
-        }
-
-        let hitFrame = NSUnionRect(panel.frame, peekPanel.frame).insetBy(dx: -8, dy: -8)
-        if hitFrame.contains(NSEvent.mouseLocation) {
-            cancelPendingCollapse()
-        } else if pointerMonitorState.collapseTask == nil {
+        guard canCollapse else { return }
+        if isPointerInside {
+            pointerWasInside = true
+            cancelCollapse()
+        } else if target != .dashboard || pointerWasInside, collapseTask == nil {
             scheduleCollapse()
         }
     }
 
+    private var isPointerInside: Bool {
+        let area = peekedRecordID == nil ? panel.frame : panel.frame.union(peekPanel.frame)
+        return area.insetBy(dx: -8, dy: -8).contains(NSEvent.mouseLocation)
+    }
+
     private func scheduleCollapse() {
-        guard !isDraggingPanel, !isShuttingDown else { return }
-        pointerMonitorState.collapseTask = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(650))
-            } catch {
-                return
-            }
-
-            guard !Task.isCancelled, let self else {
-                return
-            }
-            guard self.isExpanded || self.isPeeking else {
-                self.pointerMonitorState.collapseTask = nil
-                return
-            }
-
-            let hitFrame: NSRect
-            if self.isExpanded {
-                hitFrame = self.panel.frame.insetBy(dx: -8, dy: -8)
-            } else {
-                hitFrame = NSUnionRect(self.panel.frame, self.peekPanel.frame).insetBy(dx: -8, dy: -8)
-            }
-            guard !hitFrame.contains(NSEvent.mouseLocation) else {
-                self.pointerMonitorState.collapseTask = nil
-                return
-            }
-
-            if self.isExpanded {
-                self.setExpanded(false)
-            } else {
-                self.dismissPeek()
-            }
-            self.pointerMonitorState.collapseTask = nil
+        guard !lifecycleState.isDragging, !lifecycleState.isShutdown else { return }
+        collapseTask?.cancel()
+        collapseTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(650))
+            guard !Task.isCancelled else { return }
+            self?.collapse()
         }
     }
 
-    private func cancelPendingCollapse() {
-        pointerMonitorState.collapseTask?.cancel()
-        pointerMonitorState.collapseTask = nil
-    }
-
-    private func removePointerMonitors() {
-        if let localEventMonitor = pointerMonitorState.localEventMonitor {
-            NSEvent.removeMonitor(localEventMonitor)
-            pointerMonitorState.localEventMonitor = nil
-        }
-        if let globalEventMonitor = pointerMonitorState.globalEventMonitor {
-            NSEvent.removeMonitor(globalEventMonitor)
-            pointerMonitorState.globalEventMonitor = nil
-        }
-    }
-
-    @objc
-    private func screenParametersDidChange(_ notification: Notification) {
-        guard !isShuttingDown else { return }
-        reposition()
-    }
-
-    private func reposition() {
-        guard !isDraggingPanel, !isShuttingDown, let screen = currentScreen else {
+    private func collapse() {
+        collapseTask = nil
+        guard canCollapse, !isPointerInside else { return }
+        // An open menu belongs to what would close under it.
+        guard RunLoop.main.currentMode != .eventTracking else {
+            scheduleCollapse()
             return
         }
-
-        let visibleFrame = screen.visibleFrame
-        guard visibleFrame.width > 0, visibleFrame.height > 0 else {
-            return
-        }
-
-        let panelSize = size(for: visibleFrame.size)
-        var frame = panel.frame
-        let previousCenter = NSPoint(x: frame.midX, y: frame.midY)
-        if isDetached {
-            frame.size = panelSize
-            frame.origin.x = previousCenter.x - panelSize.width / 2
-            frame.origin.y = previousCenter.y - panelSize.height / 2
-            frame = SidebarFramePlacement.clamped(frame, to: visibleFrame)
+        if target == .dashboard {
+            close()
         } else {
-            frame = SidebarFramePlacement.attachedFrame(
-                frame,
-                size: panelSize,
-                to: visibleFrame,
-                edge: attachment,
-                preservingPosition: hasPositionedPanel
-                    ? SidebarFramePlacement.alongEdgePosition(for: frame, edge: attachment)
-                    : nil
-            )
-        }
-        setPanelFrame(frame)
-
-        let peekSize = CGSize(
-            width: min(Metrics.peekWidth, visibleFrame.width),
-            height: min(peekHeight, Metrics.peekMaximumHeight, visibleFrame.height)
-        )
-        let peekFrame = SidebarFramePlacement.peekFrame(
-            for: frame,
-            peekSize: peekSize,
-            visibleFrame: visibleFrame,
-            edge: isDetached ? nil : attachment,
-            gap: Metrics.peekGap
-        )
-        peekPanel.setFrame(peekFrame, display: true)
-
-        let tailEdge = SidebarFramePlacement.peekTailEdge(peek: peekFrame, panel: frame)
-        if tailEdge != peekTailEdge {
-            peekTailEdge = tailEdge
-            if isPeeking { updatePeekPanelContent() }
+            dismissPeek()
+            settle()
         }
     }
 
-    private var currentScreen: NSScreen? {
-        screen(containing: panel.frame)
-            ?? screen(nearestTo: panel.frame)
-            ?? NSScreen.main
-            ?? NSScreen.screens.first
-    }
-
-    private func screen(containing frame: NSRect) -> NSScreen? {
-        let center = NSPoint(x: frame.midX, y: frame.midY)
-        if let screen = NSScreen.screens.first(where: { $0.visibleFrame.contains(center) }) {
-            return screen
-        }
-
-        return NSScreen.screens
-            .filter { $0.visibleFrame.intersects(frame) }
-            .max { first, second in
-                let firstIntersection = first.visibleFrame.intersection(frame)
-                let secondIntersection = second.visibleFrame.intersection(frame)
-                return firstIntersection.width * firstIntersection.height
-                    < secondIntersection.width * secondIntersection.height
-            }
-    }
-
-    private func screen(nearestTo frame: NSRect) -> NSScreen? {
-        let screens = NSScreen.screens
-        guard let nearestFrame = SidebarFramePlacement.nearestVisibleFrame(
-            to: frame,
-            among: screens.map(\.visibleFrame)
-        ) else {
-            return nil
-        }
-        return screens.first(where: { $0.visibleFrame == nearestFrame })
-    }
-
-    private func observeStoreChanges() {
-        guard !isShuttingDown else { return }
-        let store = store
-        withObservationTracking {
-            _ = store.presentationRecords
-            _ = store.sidebarEdge
-            _ = store.liquidGlassEnabled
-            _ = store.slimRailEnabled
-        } onChange: { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self, !self.isShuttingDown else { return }
-                if self.attachment != self.store.sidebarEdge {
-                    self.attachToEdge(self.store.sidebarEdge)
-                } else if self.isPeeking {
-                    self.updatePeekPanelContent()
-                } else {
-                    self.reposition()
-                }
-                self.observeStoreChanges()
-            }
-        }
-    }
-
-    private var compactHeight: CGFloat {
-        let isSlim = store.slimRailEnabled
-        let accountCount = store.compactRecords.count
-        let spacingCount = max(accountCount - 1, 0)
-        let contentHeight = (isSlim ? Metrics.slimBaseHeight : Metrics.compactBaseHeight)
-            + CGFloat(accountCount) * (isSlim ? Metrics.slimProviderHeight : Metrics.compactProviderHeight)
-            + CGFloat(spacingCount) * (isSlim ? Metrics.slimProviderSpacing : Metrics.compactProviderSpacing)
-        return max(isSlim ? Metrics.minimumSlimHeight : Metrics.minimumCompactHeight, contentHeight)
-    }
-
-    private func size(for visibleSize: CGSize) -> CGSize {
-        let requestedWidth: CGFloat
-        let requestedHeight: CGFloat
-
-        if isExpanded {
-            requestedWidth = Metrics.expandedWidth
-            requestedHeight = Metrics.expandedHeight
-        } else {
-            requestedWidth = store.slimRailEnabled ? Metrics.slimCollapsedWidth : Metrics.collapsedWidth
-            requestedHeight = compactHeight
-        }
-
-        return CGSize(
-            width: min(requestedWidth, visibleSize.width),
-            height: min(requestedHeight, visibleSize.height)
-        )
+    private func cancelCollapse() {
+        collapseTask?.cancel()
+        collapseTask = nil
     }
 }
 
-@MainActor
 private final class EdgePanel: NSPanel {
-    override var canBecomeKey: Bool {
-        false
+    /// Off unless the user opened the dashboard with the keyboard or the menu.
+    var acceptsKey = false
+    var onEscape: (() -> Void)?
+
+    init(size: NSSize) {
+        super.init(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        isFloatingPanel = true
+        level = .floating
+        hidesOnDeactivate = false
+        becomesKeyOnlyIfNeeded = true
+        isReleasedWhenClosed = false
+        animationBehavior = .none
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     }
 
-    override var canBecomeMain: Bool {
-        false
+    override var canBecomeKey: Bool { acceptsKey }
+
+    override var canBecomeMain: Bool { false }
+
+    override func sendEvent(_ event: NSEvent) {
+        // 53 is the Escape key.
+        if event.type == .keyDown, event.keyCode == 53, let onEscape {
+            onEscape()
+        } else {
+            super.sendEvent(event)
+        }
+    }
+}
+
+/// Reports the pointer entering and leaving, also while another app is active.
+private final class PointerTrackingView: NSView {
+    var onCrossing: (() -> Void)?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        guard trackingAreas.isEmpty else { return }
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onCrossing?()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onCrossing?()
+    }
+}
+
+private extension NSScreen {
+    /// Survives restarts and other ports, unlike the display number.
+    var displayID: String {
+        let number = (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(number)?.takeRetainedValue() else { return String(number) }
+        return CFUUIDCreateString(nil, uuid) as String
     }
 }

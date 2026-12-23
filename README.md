@@ -1,43 +1,45 @@
 # SideBarAI
 
-SideBarAI is a native macOS menu-bar utility with an edge-attached, expandable sidebar for monitoring AI provider usage and quotas. It is built with Swift 6 and Swift Package Manager and requires macOS 14 or newer.
+SideBarAI shows how much of your AI quotas is used, and whether the rest will last until they reset. It lives in the macOS menu bar with a small rail on a screen edge: point at it for details, click it for the dashboard.
 
-## Features
+<img src="docs/images/dashboard.png" alt="The dashboard: quotas for Claude, Codex and GitHub Copilot with their pace, an account that needs a new sign-in, and what was used on this Mac" width="368">
 
-- Compare accounts in the expanded sidebar: each quota shows the percentage used and its reset time. Hover over a bar to see the percentage left.
-- Click an account’s **Local OMP** row to see the 30-day model breakdown, excluded records and pricing sources. Click again to collapse it.
-- A trend line on each card showing its peak usage over the last 7 days. Only the percentages and their times are kept, in the app's preferences on this Mac.
-- Local OMP model token totals (including cached input) for the last 30 days, with Codex and Claude cost estimates calculated from published OpenAI and Anthropic rates—not saved dollar amounts or subscription bills.
-- Manual refresh or scheduled refresh every 1, 5, 15, or 30 minutes, or hourly.
-- Menu-bar controls for showing or hiding the sidebar, compact or expanded views, and attachment to the left, right, top, or bottom screen edge.
-- Compact two-line account summaries in the menu bar; open an account's submenu for its full identity, plan, saved resets, local token totals, and pricing notes.
-- Provider enable/disable and visibility controls.
-- Optional consolidation of multiple discovered Codex accounts into one weighted quota.
-- Codex accounts discovered from your existing OMP logins on each refresh; no separate login manager or credential copies.
-- Configurable startup state, optional Liquid Glass styling, launch at login, and quota alerts.
+It needs macOS 14 or newer on Apple silicon.
 
-## Supported providers
+## What it shows
 
-Sign in to the provider CLIs first. SideBarAI reads authenticated usage from the local CLI sessions you already use.
+- **Every quota of every account**, with its reset time. A tick on each bar marks an even pace. The text below it says where the quota is heading: "About 64% by reset" or "Runs out Sat 2 PM". Click a bar to see how it filled up.
+- **Saved limit resets** and when they expire.
+- **What was used on this Mac**: tokens and their cost at API prices, counted from the logs of OMP, Claude Code and Codex. **Usage Insights** splits it by day, model, project, account or tool.
+- **Problems that need you**, such as an expired login, with the command that fixes them.
+- **Alerts** when a limit reaches 50, 75, 90 or 100%, when a quota may run out before it resets, when it is full again, and when a saved reset is about to expire.
 
-| Provider | Authentication and requirements |
+The menu bar icon carries a small meter for the first three accounts, and can show the highest percentage as a number.
+
+![Usage Insights: cost per day, stacked by model, with a table of models below](docs/images/insights.png)
+
+## Accounts
+
+SideBarAI reads the logins you already have. It never signs in for you and stores no credentials.
+
+| Provider | What you need |
 | --- | --- |
-| Claude Code | Claude Code OAuth. Run `claude` and complete sign-in. Extra logins made with `CLAUDE_CONFIG_DIR=~/.claude-<name> claude` appear as separate cards after relaunch. |
-| ChatGPT / Codex | Existing OMP logins. Open `omp`, use `/login` for Codex, then refresh SideBarAI. |
-| Antigravity CLI | Run `agy` and complete sign-in. Usage reporting requires `agy` 1.1.11 or newer. |
+| Claude | Claude Code (`claude`), OMP, or both. Extra Claude Code logins made with `CLAUDE_CONFIG_DIR=~/.claude-<name> claude` appear as separate accounts after a relaunch. |
+| Codex | An OMP login: run `omp`, then `/login`. |
+| Antigravity | The Antigravity CLI (`agy`) 1.1.11 or newer, signed in. |
+| Everything else OMP reports a quota for | An OMP login. GitHub Copilot, Cursor, Kimi, Z.ai, MiniMax, Grok and others appear on their own. |
 
-## Install from source
+When OMP and Claude Code are signed in to the same Claude account, there is one card. OMP's reading is used first, because Anthropic limits how often usage can be asked for.
 
-### Requirements
+## Install
 
-- macOS 14 or newer.
-- Swift 6 and Swift Package Manager.
-- Signed-in provider CLIs for the providers you want to monitor.
-- `rtk` on your `PATH`. The checked-in build scripts use it to run and condense SwiftPM output.
+Download the latest notarized app from [Releases](https://github.com/questfully/SideBarAI/releases), or use Homebrew:
 
-### Build and install
+```sh
+brew install --cask questfully/tap/sidebarai
+```
 
-From a terminal:
+To build it yourself you need Swift 6 and `rtk` on your `PATH` (the build scripts run SwiftPM through it):
 
 ```sh
 git clone https://github.com/questfully/SideBarAI.git
@@ -45,104 +47,64 @@ cd SideBarAI
 bash scripts/build-install.sh
 ```
 
-This builds a release, creates an ad-hoc signed `SideBarAI.app`, and installs it to `/Applications`. It publishes nothing. The destination directory must already exist and be writable.
+This builds a release, signs it for this Mac only, and installs it in `/Applications`. It publishes nothing. Use `--install-dir "$HOME/Applications"` to install without administrator access, and `--dry-run` to build without installing.
 
-To install without administrator access:
+## Use
 
-```sh
-mkdir -p "$HOME/Applications"
-bash scripts/build-install.sh --install-dir "$HOME/Applications"
-```
+- **Rail:** drag it by its grip to any screen edge, or away from the edges to let it float. It remembers its place and its display. Settings can make it narrower, or hide it until the pointer reaches the edge.
+- **Dashboard:** click a tile, the menu bar icon, or press the keyboard shortcut you choose in Settings. It closes when the pointer leaves it, or with Escape.
+- **Checks** run every 5 minutes unless you choose otherwise. They stop while the display sleeps and run right after a quota resets. If a check fails, the last reading stays, marked with its time.
 
-Useful options:
+## Usage on this Mac
 
-```sh
-bash scripts/build-install.sh --configuration debug --install-dir "$HOME/Applications"
-bash scripts/build-install.sh --dry-run
-```
+SideBarAI counts requests of the last 30 days in the session logs of OMP (`~/.omp/agent/sessions`), Claude Code (`~/.claude*/projects`) and Codex (`~/.codex/sessions`). The first scan reads everything, about a second per gigabyte on a recent Mac. After that only new lines are read.
 
-Launch the installed app with:
+Costs are what the same usage would cost at published API prices. They are not your subscription bill.
 
-```sh
-open /Applications/SideBarAI.app
-# or
-open "$HOME/Applications/SideBarAI.app"
-```
+- Claude models use [Anthropic's API prices](https://platform.claude.com/docs/en/about-claude/pricing), Codex models [OpenAI's rate card](https://help.openai.com/en/articles/20001415-chatgpt-rate-card-for-enterprise-usd-pricing). Both were checked on 2026-12-24 and are built into the app, in `ClaudeModelPricing.swift` and `CodexModelPricing.swift`. A new price applies to past usage too.
+- Cached input, 5-minute and 1-hour cache writes, fast mode and US-only inference are priced when the log records them. Batch discounts, tool fees, regional surcharges and contract discounts are not included.
+- Other providers use the cost OMP recorded.
+- A request without a published price is counted but not priced. The total then reads "≥ $918" instead of "≈ $918".
+- Requests are matched to accounts by what the log records. Claude Code does not record the account, so its logs count towards the login of their folder. Requests without any trace of an account appear only in the totals and in Usage Insights.
 
-## Codex accounts through OMP
+## Privacy
 
-Sign in once in OMP. SideBarAI discovers accounts and usage through `omp usage --json`; it does not read or modify Codex credential files. There is no separate `sidebarai` login CLI.
-
-1. Open `omp` and use `/login` to add your Codex accounts.
-2. Refresh SideBarAI, or wait for its scheduled refresh.
-
-OMP owns authentication and account selection. Account changes appear on refresh without restarting SideBarAI. Failed discovery keeps known accounts with an explicit unavailable state rather than treating the failure as logout. Accounts without quota data remain visible as unavailable.
-
-OMP must be installed and discoverable by the app. The app uses its existing executable search paths, including common user-local and Homebrew locations. OMP does not report which login is active, so SideBarAI does not guess or mark an account active. Subscription renewal dates are no longer read from Codex tokens.
-
-The former custom CLI has been removed. Previously saved files under `~/.codex/accounts` are left untouched but are no longer used by SideBarAI. Accounts saved only there must also be signed in through OMP to appear.
-
-## First launch
-
-1. Sign in to the provider CLIs you want to monitor.
-2. Open SideBarAI and open Settings from the menu bar.
-3. Enable the providers, choose refresh and sidebar options, and optionally authorize Claude Keychain access.
-4. Show the sidebar from the menu bar and refresh usage.
-
-## Development
-
-Run tests and a release build from the repository root:
-
-```sh
-DYLD_FRAMEWORK_PATH="$PWD/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64" swift test
-swift build -c release
-```
-
-The test suite is in `Tests/SideBarAITests`; OMP account tests use synthetic reports rather than real credentials.
-
-To create an app bundle without installing it:
-
-```sh
-bash scripts/package-app.sh release
-```
-
-This makes a local, ad-hoc signed `dist/SideBarAI.app`. To publish a release instead (maintainers only), run `bash scripts/build-install.sh --publish` or `SIDEBARAI_PUBLISH=1 bash scripts/package-app.sh release`.
-
-Publishing builds SwiftPM, verifies the manual-only updater policy, assigns the next numeric version/build, Developer ID signs nested code and the app with team `F57QJC4XU3` while preserving entitlements and bundle ID `com.icelemontees.SideBarAI`, submits using the existing Keychain profile `notary`, staples and validates the ticket, assesses Gatekeeper, and publishes a new release to the existing `questfully/SideBarAI` destination. It verifies uploaded and public download checksums before pushing the signed feed and cask to `questfully/homebrew-tap` main from the project-private `dist/update-tap` clone, fetching/rebasing its own commit before a normal push. Existing releases are never overwritten. With `--publish`, `--dry-run` suppresses installation only; publication still occurs.
-
-The ready app is `dist/SideBarAI.app`; immutable app/ZIP/signed appcast/notarization records are retained under `dist/releases/<version>/`. Never delete a failed release directory or draft blindly: inspect its recorded Apple submission and GitHub draft before retrying. Build locks prevent concurrent runs. The publisher requires existing Developer ID and app-specific Sparkle signing keys in Keychain, `gh` publication access, and the notary profile. It does not export secrets or grant permissions. Authored source is not included in the app ZIP or public tap. Packaging without `--publish` is local/ad-hoc and does not publish.
-
-If multiple valid Developer ID certificates exist for the team, set `SIDEBARAI_DEVELOPER_IDENTITY` to the intended 40-character fingerprint from `security find-identity -v -p codesigning`; the publisher verifies that it is currently valid and belongs to the expected team.
-
-Update-key access goes through `scripts/signing.swift`: it disables Keychain interaction before reading the existing key, checks it against the bundle's pinned public key, and passes it only through an anonymous stdin pipe to Sparkle. Missing, locked, approval-required, or mismatched keys fail closed; there is no retry, key generation, rotation, key file, or permission change. Signature verification uses public-only CryptoKit without Keychain access. This helper does not make Developer ID signing or the notarization profile noninteractive; do not resume those stages while their separate no-prompt prerequisite is unresolved.
-
-### In-app updates
-
-Choose **Check for Updates…** from the menu bar. Sparkle 2.10.0 requires both a signed appcast and Ed25519-signed archives, validates the signed app identity, and asks before installing/relaunching. Update checks, automatic downloads/installation, permission prompts, and system profiling are disabled, including persisted Sparkle preferences. The HTTPS feed is `https://raw.githubusercontent.com/questfully/homebrew-tap/main/appcasts/sidebarai.xml`. Update signatures use the existing app-specific Keychain account `com.icelemontees.SideBarAI`; only its public verification key is in the bundle. Old versions without Sparkle need this notarized version installed once. Settings/usage login state remain owned by their existing stores; normal termination saves sidebar state and shuts down usage work.
-
-Run the small release policy checks with `python3 scripts/release.py --selftest` and the packaged executable with `--update-selftest`; these checks do not install an update. GUI install/relaunch and provider behavior are checked separately.
-
-## Privacy and credentials
-
-SideBarAI monitors usage without managing credentials. Codex account discovery and usage are delegated to OMP; SideBarAI does not copy its tokens. Claude may optionally use macOS Keychain access after you authorize it in Settings. Background reads disable both LocalAuthentication interaction and legacy login-Keychain dialogs. If access needs approval, usage remains unavailable until you choose **Use Keychain**; refreshes do not request your password. Already-authorized credentials can still be picked up silently after Claude Code rotates them. The legacy interaction guard uses deprecated Security APIs because Claude Code stores its item in the login Keychain, not the Data Protection keychain.
-
-If **Use Keychain** fails, Settings distinguishes a macOS Security error (with its numeric code) from a successful Keychain read containing an expired or invalid Claude login. For the latter, sign in again using `claude`, then retry **Use Keychain**. No credential contents are shown.
-
-SideBarAI does not create, refresh, or display fake usage values. Provider and network availability can affect the usage shown in the sidebar.
-
-### Model cost estimates
-
-The bundled rate table in `CodexModelPricing.swift` was checked against [OpenAI’s Codex rate card](https://help.openai.com/en/articles/20001415-chatgpt-rate-card-enterprise-token-based-pricing) on **2026-12-14**. The app shows that date and source. The USD figures are Enterprise Codex rate-card estimates, not ChatGPT subscription charges; they are current-rate equivalents of recorded local usage, not historical charges, and the app does not download new prices automatically.
-
-Each account-linked `openai-codex` request is priced from separate input, output, and cached-input counts. Codex cache writes are not charged. The calculation applies recorded Fast-mode changes (2× on current models). The rate card exempts ChatGPT sign-in, which OMP's `openai-codex` uses, from the long-context surcharge, so none is applied. Missing speed settings assume Standard. Regional surcharges, tool fees, subscription allowances, and contract discounts are not included.
-
-Only exact supported model IDs are priced. Spark, unsupported tiers/models, or incomplete/inconsistent token breakdowns remain unpriced—even if OMP saved a nonzero dollar amount. A **priced subtotal** excludes unpriced models and is shown as `≥ $X`, never as a complete total. Missing account pins remain excluded rather than assigned to a guessed owner.
-
-Claude estimates use the rate table in `ClaudeModelPricing.swift`, checked against [Anthropic’s API pricing](https://platform.claude.com/docs/en/about-claude/pricing) on **2026-12-14**. Each account-linked `anthropic` request is priced from separate input, output, cache-write, and cache-read counts (Opus 5.5 cache reads are 0.05× input; Fable 5.2 0.025×). Cache writes OMP records with a 1-hour TTL cost 2× input; others use the 5-minute rate. Fast mode, Batch, US-only inference, and tool fees are not included. These are API-equivalent figures; Claude Pro/Max subscriptions are not billed per token. Claude Code OAuth does not reveal an account identity, so OMP history is attached to the Claude card only when OMP has exactly one Anthropic account.
+- Nothing leaves this Mac except the usage checks themselves, made by OMP, by `agy`, or by SideBarAI to Anthropic with Claude Code's login.
+- From the logs only token counts, times, model names and folder names are kept. Message text is skipped. The result is a cache at `~/Library/Caches/com.icelemontees.SideBarAI/local-usage.plist` that only you can read. Turn off **Count usage on this Mac** in Settings to stop reading the logs and delete it.
+- The macOS Keychain is read only after you choose **Use Keychain** in Settings, and only for Claude Code's login. Checks in the background never show a password prompt. Claude Code keeps its login in the login keychain, so this uses older Security calls that Apple marks as deprecated.
+- Update checks happen only when you choose **Check for Updates…**.
 
 ## Troubleshooting
 
-- **Missing or stale usage:** Confirm the provider CLI is signed in, the provider is enabled and visible, then try a manual refresh.
-- **No Antigravity usage:** Confirm `agy` is version 1.1.11 or newer and that sign-in is complete.
-- **Missing model usage or cost:** Model summaries cover account-linked local OMP history only. Excluded unassigned records are disclosed separately. Unsupported models (including Spark) and unusable token/speed data show cost unavailable; supported complete records are recalculated even when their saved cost was zero or missing.
-- **Installation fails:** Check that the destination directory exists and is writable, and that `rtk` is available on your `PATH`.
+- **An account is missing:** check that it is signed in (`omp usage` lists what OMP knows) and switched on in Settings, Accounts. Then choose Refresh Now.
+- **"This login has expired":** open Claude Code once with the command shown. It renews its login by itself.
+- **No alerts:** allow notifications for SideBarAI in System Settings. A build you made yourself may not be allowed to send notifications; it then shows alerts in a small window at the top right.
+- **No usage on this Mac:** only OMP, Claude Code and Codex keep logs SideBarAI can read.
+
+## Development
+
+```sh
+export DYLD_FRAMEWORK_PATH="$PWD/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64"
+swift test
+swift build -c release
+```
+
+Tests use invented accounts and temporary folders, never real logins. To render every view with invented data, for a visual check or for the pictures above:
+
+```sh
+SIDEBARAI_SCREENSHOTS=/tmp/shots swift test --filter Screenshots
+```
+
+`bash scripts/package-app.sh release` makes `dist/SideBarAI.app` for this Mac without installing it.
+
+### Publishing (maintainers)
+
+`bash scripts/build-install.sh --publish` or `SIDEBARAI_PUBLISH=1 bash scripts/package-app.sh release` publishes a release. It assigns the next version and build number, signs with Developer ID (team `F57QJC4XU3`), notarizes with the Keychain profile `notary`, staples, checks Gatekeeper, and creates a new release in `questfully/SideBarAI`. It compares the uploaded and the public download with the original before it pushes the signed update feed and the cask to `questfully/homebrew-tap` from its own clone in `dist/update-tap`. Existing releases are never overwritten. With `--publish`, `--dry-run` only skips the installation.
+
+Each release keeps its app, archive, feed and notarization record in `dist/releases/<version>/`. Do not delete a failed release directory or draft before you have looked at its Apple submission and GitHub draft. A build lock prevents two runs at once.
+
+- If the team has several Developer ID certificates, set `SIDEBARAI_DEVELOPER_IDENTITY` to the 40-character fingerprint from `security find-identity -v -p codesigning`.
+- Update signing goes through `scripts/signing.swift`. It reads the existing key without any Keychain prompt, checks it against the public key in the app, and hands it to Sparkle through a pipe. A missing, locked or different key stops the release. There is no key creation, rotation, key file or permission change. Developer ID signing and the notarization profile can still prompt.
+- `python3 scripts/release.py --selftest` and `SideBarAI --update-selftest` check the release rules without publishing or updating anything.
+
+Updates use Sparkle 2.10.0 with a signed feed and signed archives, and only when the user asks. The feed is `https://raw.githubusercontent.com/questfully/homebrew-tap/main/appcasts/sidebarai.xml`; its signing key is the Keychain account `com.icelemontees.SideBarAI`.

@@ -26,7 +26,7 @@ struct AdapterRegressionTests {
             Issue.record("Expected Claude usage after dropping malformed windows")
             return
         }
-        #expect(snapshot.windows.map(\.id) == ["seven-day", "seven-day-opus"])
+        #expect(snapshot.windows.map(\.id) == ["anthropic:7d", "anthropic:7d:opus"])
         #expect(snapshot.windows.compactMap(\.percentUsed) == [37.0, 19.0])
     }
 
@@ -51,13 +51,7 @@ struct AdapterRegressionTests {
             keychainReader: { _ in Data(#"{"claudeAiOauth":{"accessToken":"keychain-token"}}"#.utf8) }
         )
 
-        // isActive runs on the main thread and never reads the Keychain; fetch() caches the login.
-        #expect(!adapter.isActive)
-        guard case .usage = await adapter.fetch() else {
-            Issue.record("Expected Keychain login to win over an empty file token")
-            return
-        }
-        #expect(adapter.isActive)
+        #expect(await adapter.fetch().snapshot?.windows.first?.percentUsed == 22)
     }
 
     @Test
@@ -71,11 +65,10 @@ struct AdapterRegressionTests {
             defaults: defaults,
             keychainReader: { _ in Data(#"{"claudeAiOauth":{"accessToken":"old","expiresAt":1000}}"#.utf8) }
         )
-        guard case let .unavailable(message) = await adapter.fetch() else {
-            Issue.record("Expected an expired login to be unavailable")
-            return
-        }
-        #expect(message.contains("expired"))
+        try write("{}", to: home.appendingPathComponent(".claude.json"))
+        let problem = await adapter.fetch().problem
+        #expect(problem?.kind == .signIn)
+        #expect(problem?.message.contains("expired") == true)
     }
 
     @Test
@@ -112,7 +105,25 @@ struct AdapterRegressionTests {
             Issue.record("Expected usage from ~/.claude-personal credentials")
             return
         }
-        #expect(snapshot.accountLabel == "Claude Code · personal")
+        #expect(snapshot.accountLabel == "personal")
+    }
+
+    @Test
+    func configDirAccountNamesItsOwnSignInCommand() async throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        try write("{}", to: home.appendingPathComponent(".claude-personal/.credentials.json"))
+        let (settings, suite) = try makeSettings()
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let adapter = ClaudeUsageAdapter(
+            credentials: LocalCredentialReader(homeDirectoryURL: home),
+            defaults: settings.defaults,
+            configDirectory: ".claude-personal",
+            keychainReader: { _ in nil }
+        )
+        let problem = await adapter.fetch().problem
+        #expect(problem?.kind == .signIn)
+        #expect(problem?.command == "CLAUDE_CONFIG_DIR=~/.claude-personal claude")
     }
 
     @Test
@@ -141,10 +152,20 @@ struct AdapterRegressionTests {
             versionRunner: AntigravityFixtureRunner(text: version),
             usageRunner: AntigravityForbiddenRunner()
         )
-        guard case .unavailable = await adapter.fetch() else {
-            Issue.record("An unsupported CLI must not run a potential model prompt")
-            return
-        }
+        #expect(await adapter.fetch().problem?.kind == .other)
+    }
+
+    @Test(arguments: [
+        (.executableNotFound, .notInstalled),
+        (.timedOut, .temporary),
+        (.commandFailed(1), .signIn)
+    ] as [(UsageCommandError, UsageProblem.Kind)])
+    func antigravityFailuresSayWhatHelps(error: UsageCommandError, kind: UsageProblem.Kind) async {
+        let adapter = AntigravityUsageAdapter(
+            versionRunner: AntigravityFailingRunner(error: error),
+            usageRunner: AntigravityForbiddenRunner()
+        )
+        #expect(await adapter.fetch().problem?.kind == kind)
     }
 
     @Test
@@ -172,17 +193,13 @@ struct AdapterRegressionTests {
 
     @Test
     func antigravityPreservesLegacyProviderVisibilityAndEnablement() throws {
-        let suite = "SideBarAITests.Migration.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        defaults.set(["gemini"], forKey: "SideBarAI.hiddenProviders")
-        defaults.set(["gemini", "claude"], forKey: "SideBarAI.disabledProviders")
-        let store = UsageStore(adapters: [], defaults: defaults, refreshInterval: .zero)
-        defer { store.shutdown() }
-        #expect(!store.isProviderVisible(.antigravity))
-        #expect(!store.isProviderEnabled(.antigravity))
-        #expect(!store.isProviderEnabled(.claude))
-        #expect(store.isProviderEnabled(.chatgpt))
+        let (settings, suite) = try makeSettings(seed: [
+            "SideBarAI.hiddenProviders": ["gemini"],
+            "SideBarAI.disabledProviders": ["gemini", "claude"]
+        ])
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        #expect(!settings.isShown(ProviderRecord(recordID: "antigravity", provider: .antigravity, state: .loading)))
+        #expect(settings.disabledProviders == [.antigravity, .claude])
     }
 
     @Test
@@ -234,26 +251,16 @@ struct AdapterRegressionTests {
         #expect(UsageDateParser.epoch(1e18) == nil)
         #expect(abs((UsageDateParser.epoch(4_102_444_800_000)?.timeIntervalSince1970 ?? -1) - 4_102_444_800) < 0.001)
     }
-
-    private func makeHome() throws -> URL {
-        let home = FileManager.default.temporaryDirectory
-            .appendingPathComponent("SideBarAI-AdapterRegression-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        return home
-    }
-
-    private func write(_ string: String, to url: URL) throws {
-        try FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try Data(string.utf8).write(to: url)
-    }
 }
 
 private struct AntigravityFixtureRunner: UsageCommandRunning {
     let text: String
     func run() async throws -> Data { Data(text.utf8) }
+}
+
+private struct AntigravityFailingRunner: UsageCommandRunning {
+    let error: UsageCommandError
+    func run() async throws -> Data { throw error }
 }
 
 private struct AntigravityForbiddenRunner: UsageCommandRunning {

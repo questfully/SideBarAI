@@ -14,11 +14,12 @@ protocol UsageCommandRunning: Sendable {
 }
 
 struct ProcessUsageCommandRunner: UsageCommandRunning {
-    private static let defaultTimeout: TimeInterval = 10
+    private static let defaultTimeout: TimeInterval = 20
     private static let maximumTimeout: TimeInterval = 90
     private static let maximumOutputBytes = 1_048_576
     private static let outputChunkSize = 64 * 1024
 
+    private let executableName: String
     private let executableURL: URL?
     private let arguments: [String]
     private let timeout: TimeInterval
@@ -29,18 +30,19 @@ struct ProcessUsageCommandRunner: UsageCommandRunning {
         executableName: String = "omp",
         arguments: [String] = ["usage", "--json"],
         executableURL: URL? = nil,
-        timeout: TimeInterval = 10,
+        timeout: TimeInterval = 20,
         isolatedWorkingDirectory: Bool = false,
         preventsApplicationLaunches: Bool = false
     ) {
-        self.executableURL = executableURL ?? Self.resolveExecutable(named: executableName)
+        self.executableName = executableName
+        self.executableURL = executableURL
         self.arguments = arguments
         self.timeout = Self.normalizedTimeout(timeout)
         self.isolatedWorkingDirectory = isolatedWorkingDirectory
         self.preventsApplicationLaunches = preventsApplicationLaunches
     }
 
-    static func resolveExecutable(named name: String) -> URL? {
+    private static func resolveExecutable(named name: String) -> URL? {
         let fileManager = FileManager.default
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else { return nil }
@@ -55,6 +57,7 @@ struct ProcessUsageCommandRunner: UsageCommandRunning {
             "/opt/homebrew/bin",
             "/usr/local/bin",
             homeDirectory.appendingPathComponent(".local/bin").path,
+            homeDirectory.appendingPathComponent(".bun/bin").path,
             homeDirectory.appendingPathComponent("bin").path,
             "/opt/local/bin",
             "/usr/bin",
@@ -78,7 +81,8 @@ struct ProcessUsageCommandRunner: UsageCommandRunning {
     }
 
     func run() async throws -> Data {
-        guard let executableURL else {
+        // Looked up on every run, so a CLI installed while the app is open is found.
+        guard let executableURL = executableURL ?? Self.resolveExecutable(named: executableName) else {
             throw UsageCommandError.executableNotFound
         }
 
@@ -228,12 +232,15 @@ private final class ProcessExecution: @unchecked Sendable {
         process.executableURL = executableURL
         process.arguments = arguments
         process.currentDirectoryURL = workingDirectoryURL
+        var environment = ProcessInfo.processInfo.environment
+        // A CLI installed with Bun is a script that needs `bun` from its own folder, which apps do not have in PATH.
+        environment["PATH"] = [executableURL.deletingLastPathComponent().path, environment["PATH"] ?? "/usr/bin:/bin"]
+            .joined(separator: ":")
         if let workingDirectoryURL {
-            var environment = ProcessInfo.processInfo.environment
             environment["PWD"] = workingDirectoryURL.path
             environment.removeValue(forKey: "OLDPWD")
-            process.environment = environment
         }
+        process.environment = environment
         process.standardInput = inputHandle
         process.standardOutput = outputPipe.fileHandleForWriting
         process.standardError = errorHandle

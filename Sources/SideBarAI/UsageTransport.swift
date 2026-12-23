@@ -1,29 +1,14 @@
 import Foundation
 
-enum UsageTransportError: LocalizedError, Equatable, Sendable {
+enum UsageTransportError: Error, Equatable, Sendable {
     case invalidResponse
     case unauthorized
     case forbidden
+    /// HTTP 429. `retryAfter` is nil when the server does not say how long to wait.
+    case rateLimited(retryAfter: TimeInterval?)
     case httpStatus(Int)
     case network
     case invalidPayload
-
-    var errorDescription: String? {
-        switch self {
-        case .invalidResponse:
-            "The provider returned an invalid response."
-        case .unauthorized:
-            "The saved provider credentials were rejected. Sign in again with the provider CLI."
-        case .forbidden:
-            "The saved account is not allowed to read usage for this provider."
-        case let .httpStatus(status):
-            "The provider returned HTTP status \(status)."
-        case .network:
-            "The provider could not be reached. Check your network connection."
-        case .invalidPayload:
-            "The provider returned an unexpected usage response."
-        }
-    }
 }
 
 struct UsageHTTPClient: Sendable {
@@ -43,41 +28,10 @@ struct UsageHTTPClient: Sendable {
         request.httpMethod = "GET"
         request.timeoutInterval = timeout
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        apply(headers, to: &request)
-        return try await send(request, as: Response.self)
-    }
-
-    func postJSON<Body: Encodable, Response: Decodable>(
-        _ url: URL,
-        body: Body,
-        headers: [String: String] = [:]
-    ) async throws -> Response {
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.timeoutInterval = timeout
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        apply(headers, to: &request)
-
-        do {
-            request.httpBody = try JSONEncoder().encode(body)
-        } catch {
-            throw UsageTransportError.invalidPayload
-        }
-
-        return try await send(request, as: Response.self)
-    }
-
-    private func apply(_ headers: [String: String], to request: inout URLRequest) {
         for (field, value) in headers {
             request.setValue(value, forHTTPHeaderField: field)
         }
-    }
 
-    private func send<Response: Decodable>(
-        _ request: URLRequest,
-        as type: Response.Type
-    ) async throws -> Response {
         let data: Data
         let response: URLResponse
 
@@ -102,15 +56,30 @@ struct UsageHTTPClient: Sendable {
             throw UsageTransportError.unauthorized
         case 403:
             throw UsageTransportError.forbidden
+        case 429:
+            throw UsageTransportError.rateLimited(
+                retryAfter: Self.retryDelay(httpResponse.value(forHTTPHeaderField: "Retry-After"))
+            )
         default:
             throw UsageTransportError.httpStatus(httpResponse.statusCode)
         }
 
         do {
-            return try JSONDecoder().decode(type, from: data)
+            return try JSONDecoder().decode(Response.self, from: data)
         } catch {
             throw UsageTransportError.invalidPayload
         }
+    }
+
+    /// `Retry-After` holds either seconds or an HTTP date.
+    private static func retryDelay(_ value: String?) -> TimeInterval? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        if let seconds = Int(value) { return TimeInterval(seconds) }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter.date(from: value)?.timeIntervalSinceNow
     }
 }
 
@@ -139,13 +108,6 @@ struct LocalCredentialReader: Sendable {
         }
 
         return FileManager.default.contents(atPath: fileURL.path)
-    }
-
-    func decode<Value: Decodable>(_ type: Value.Type, relativePath: String) -> Value? {
-        guard let data = data(relativePath: relativePath) else {
-            return nil
-        }
-        return try? JSONDecoder().decode(type, from: data)
     }
 }
 

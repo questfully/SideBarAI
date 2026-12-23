@@ -11,16 +11,61 @@ private final class UserDefaultsBox: @unchecked Sendable {
     }
 }
 
-private final class ClaudeCredentialCache: @unchecked Sendable {
+/// The account a Claude Code login belongs to. Holds no secrets.
+struct ClaudeLogin: Equatable, Sendable {
+    let accountID: String
+    let organizationID: String?
+    let email: String?
+    let planLabel: String?
+}
+
+private final class ClaudeLoginCache: @unchecked Sendable {
     enum State {
         case notRead
         case unavailable
         case data(Data)
     }
 
+    struct FileStamp: Equatable {
+        let size: Int
+        let modified: Date
+    }
+
     private let lock = NSLock()
     private var state: State = .notRead
     private var authorizationFailure: String?
+    private var login: ClaudeLogin?
+    private var loginStamp: FileStamp?
+    private var ompOwners: Set<String> = []
+    private var blockedUntil: Date?
+
+    func currentLogin() -> ClaudeLogin? { lock.withLock { login } }
+
+    func hasLogin(stamp: FileStamp) -> Bool { lock.withLock { loginStamp == stamp } }
+
+    func storeLogin(_ newLogin: ClaudeLogin?, stamp: FileStamp?) {
+        lock.withLock {
+            if login != newLogin { ompOwners = [] }
+            login = newLogin
+            loginStamp = stamp
+        }
+    }
+
+    func owners() -> Set<String> { lock.withLock { ompOwners } }
+
+    func storeOwners(_ owners: Set<String>, for owner: ClaudeLogin) {
+        lock.withLock {
+            if login == owner { ompOwners = owners }
+        }
+    }
+
+    func isBlocked(at date: Date) -> Bool {
+        lock.withLock { blockedUntil.map { date < $0 } ?? false }
+    }
+
+    func block(until date: Date) {
+        lock.withLock { blockedUntil = date }
+    }
 
     func failureMessage() -> String? { lock.withLock { authorizationFailure } }
 
@@ -59,6 +104,8 @@ private final class ClaudeCredentialCache: @unchecked Sendable {
 
 struct ClaudeUsageAdapter: UsageProviderAdapter {
     private static let keychainAccessDefaultsKey = "SideBarAI.claudeKeychainAccessEnabled"
+    private static let ompReadingLifetime: TimeInterval = 15 * 60
+    private static let rateLimitWait: ClosedRange<TimeInterval> = 120...3_600
 
     static let defaultConfigDirectory = ".claude"
 
@@ -70,8 +117,9 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
     private let credentials: LocalCredentialReader
     private let defaults: UserDefaultsBox
     private let keychainReader: @Sendable (Bool) throws -> Data?
-    private let credentialCache: ClaudeCredentialCache
-    private let ompUsageSource: OMPUsageSource?
+    private let cache = ClaudeLoginCache()
+    private let omp: OMPUsageSource?
+    private let now: @Sendable () -> Date
 
     init(
         http: UsageHTTPClient = UsageHTTPClient(),
@@ -79,7 +127,8 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
         defaults: UserDefaults = .standard,
         configDirectory: String = ClaudeUsageAdapter.defaultConfigDirectory,
         keychainReader: (@Sendable (Bool) throws -> Data?)? = nil,
-        ompUsageSource: OMPUsageSource? = nil
+        omp: OMPUsageSource? = nil,
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.http = http
         self.credentials = credentials
@@ -92,8 +141,8 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
         self.keychainReader = keychainReader ?? {
             try ClaudeUsageAdapter.readKeychainData(service: service, allowInteraction: $0)
         }
-        self.credentialCache = ClaudeCredentialCache()
-        self.ompUsageSource = ompUsageSource
+        self.omp = omp
+        self.now = now
     }
 
     private var isDefaultAccount: Bool { configDirectory == Self.defaultConfigDirectory }
@@ -104,11 +153,63 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
     }
 
     var recordID: String { accountName.map { "claude:\($0)" } ?? provider.rawValue }
-    var accountLabel: String? { accountName }
+    // Read on the main thread, so these use only what `login()` cached.
+    var accountLabel: String? { cache.currentLogin()?.email ?? accountName }
+    var planLabel: String? { cache.currentLogin()?.planLabel }
+    var localOwners: Set<String> { cache.owners().union(["claude:\(configDirectory)"]) }
 
     private var credentialsPath: String { "~/\(configDirectory)/.credentials.json" }
     private var signInCommand: String {
         isDefaultAccount ? "claude" : "CLAUDE_CONFIG_DIR=~/\(configDirectory) claude"
+    }
+
+    private var loginPath: String { isDefaultAccount ? ".claude.json" : "\(configDirectory)/.claude.json" }
+
+    /// The account this login belongs to, from Claude Code's settings file. Reads disk; call off the main thread.
+    func login() -> ClaudeLogin? {
+        let path = credentials.homeDirectoryURL.appendingPathComponent(loginPath).resolvingSymlinksInPath().path
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: path),
+              let size = attributes[.size] as? Int,
+              let modified = attributes[.modificationDate] as? Date else {
+            cache.storeLogin(nil, stamp: nil)
+            return nil
+        }
+        let stamp = ClaudeLoginCache.FileStamp(size: size, modified: modified)
+        if !cache.hasLogin(stamp: stamp) {
+            cache.storeLogin(readLogin(), stamp: stamp)
+        }
+        return cache.currentLogin()
+    }
+
+    private func readLogin() -> ClaudeLogin? {
+        guard let data = credentials.data(relativePath: loginPath),
+              let account = (try? JSONDecoder().decode(ClaudeSettingsFile.self, from: data))?.oauthAccount,
+              let accountID = nonEmpty(account.accountUuid) else { return nil }
+        return ClaudeLogin(
+            accountID: accountID,
+            organizationID: nonEmpty(account.organizationUuid),
+            email: nonEmpty(account.emailAddress),
+            planLabel: Self.planLabel(type: account.organizationType, tier: account.organizationRateLimitTier)
+        )
+    }
+
+    private static func planLabel(type: String?, tier: String?) -> String? {
+        let multiplier = tier?.firstMatch(of: /max_([0-9]+)x/).map { "\($0.output.1)x" }
+        let plan: String? = switch type {
+        case "claude_max": "Max"
+        case "claude_pro": "Pro"
+        case "claude_team": "Team"
+        case "claude_enterprise": "Enterprise"
+        default: multiplier == nil ? nil : "Max"
+        }
+        return plan.map { [$0, multiplier].compactMap { $0 }.joined(separator: " ") }
+    }
+
+    private var isSetUp: Bool {
+        let home = credentials.homeDirectoryURL
+        return !isDefaultAccount || [loginPath, configDirectory].contains {
+            FileManager.default.fileExists(atPath: home.appendingPathComponent($0).path)
+        }
     }
 
     /// Claude Code suffixes the Keychain service with the first 8 hex chars of
@@ -156,74 +257,81 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
     }
 
     var keychainAccessAuthorizedForRun: Bool {
-        guard case let .data(data) = credentialCache.value(),
+        guard case let .data(data) = cache.value(),
               case let .success(oauth) = decodeKeychainCredentials(data) else {
             return false
         }
         return isUsableForAuthorization(oauth)
     }
 
-    /// Runs on the main thread when cards are built, so it never touches the Keychain;
-    /// `fetch()` refreshes the cached Keychain login in the background.
-    var isActive: Bool {
-        guard case let .success(oauth) = loadOAuthCredentials(readKeychain: false),
-              nonEmpty(oauth.accessToken) != nil else {
-            return false
-        }
-
-        if let expiresAt = oauth.expiresAt?.value {
-            guard let expiryDate = UsageDateParser.epoch(expiresAt) else {
-                return false
-            }
-            return expiryDate > Date().addingTimeInterval(30)
-        }
-        return true
+    func fetch() async -> ProviderState {
+        // OMP already checked this account: no second request to a rate-limited endpoint, no Keychain access.
+        let ompReading = try? await ompSnapshot()
+        guard !Task.isCancelled else { return .loading }
+        if let ompReading { return .usage(ompReading) }
+        return await fetchDirectly()
     }
 
-    func fetch() async -> ProviderState {
+    /// nil when OMP has no recent reading for the account this login belongs to.
+    private func ompSnapshot() async throws -> UsageSnapshot? {
+        guard let login = login(), let omp,
+              let account = try await omp.claudeAccount(
+                  accountID: login.accountID,
+                  organizationID: login.organizationID
+              ) else { return nil }
+        cache.storeOwners(account.localOwners, for: login)
+        guard !account.isDisabled,
+              let snapshot = try await omp.snapshot(for: account),
+              now().timeIntervalSince(snapshot.updatedAt) <= Self.ompReadingLifetime else { return nil }
+        return UsageSnapshot(
+            windows: snapshot.windows,
+            updatedAt: snapshot.updatedAt,
+            accountLabel: snapshot.accountLabel ?? login.email,
+            planLabel: snapshot.planLabel ?? login.planLabel,
+            sourceLabel: snapshot.sourceLabel,
+            savedResets: snapshot.savedResets
+        )
+    }
+
+    private func fetchDirectly() async -> ProviderState {
         let oauth: ClaudeOAuthCredentials
         switch loadOAuthCredentials() {
         case let .failure(issue):
-            return .unavailable(message: ProviderFailureMessage.credential(issue, command: signInCommand))
+            return .unavailable(isSetUp
+                ? ProviderFailure.credential(issue, command: signInCommand)
+                : ProviderFailure.claudeNotSetUp)
         case let .success(value):
             oauth = value
         }
 
         guard let accessToken = nonEmpty(oauth.accessToken) else {
-            return .unavailable(message: ProviderFailureMessage.credential(
-                .accessTokenMissing(path: credentialsPath),
-                command: signInCommand
-            ))
+            return .unavailable(ProviderFailure.credential(.accessTokenMissing, command: signInCommand))
         }
 
         if let expiresAt = oauth.expiresAt?.value {
             guard let expiryDate = UsageDateParser.epoch(expiresAt) else {
-                credentialCache.clear()
-                return .unavailable(message: ProviderFailureMessage.credential(
-                    .jsonUnreadable(path: credentialsPath),
+                cache.clear()
+                return .unavailable(ProviderFailure.credential(
+                    .unreadable(location: credentialsPath),
                     command: signInCommand
                 ))
             }
-            if expiryDate <= Date().addingTimeInterval(30) {
-                credentialCache.clear()
-                return .unavailable(message: ProviderFailureMessage.tokenExpired(
-                    provider: "Claude",
-                    command: signInCommand
-                ))
+            if expiryDate <= now().addingTimeInterval(30) {
+                cache.clear()
+                return .unavailable(ProviderFailure.tokenExpired(command: signInCommand))
             }
         }
 
         // Keychain keeps serving a revoked token until Claude Code rotates it; don't resend it.
-        if credentialCache.isRejected(accessToken) {
-            return .unavailable(message: ProviderFailureMessage.transport(
-                .unauthorized,
-                provider: "Claude",
-                command: signInCommand
-            ))
+        if cache.isRejected(accessToken) {
+            return .unavailable(ProviderFailure.claude(.unauthorized, command: signInCommand))
+        }
+        if cache.isBlocked(at: now()) {
+            return .unavailable(ProviderFailure.claude(.rateLimited(retryAfter: nil), command: signInCommand))
         }
 
         guard let url = URL(string: "https://api.anthropic.com/api/oauth/usage") else {
-            return .unavailable(message: "Claude usage endpoint is unavailable.")
+            return .unavailable(ProviderFailure.claude(.invalidResponse, command: signInCommand))
         }
 
         let headers = [
@@ -233,59 +341,38 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
 
         do {
             let response: ClaudeUsageResponse = try await http.getJSON(url, headers: headers)
-            let windows = [
-                makeWindow(response.fiveHour, id: "five-hour", label: "5-hour session"),
-                makeWindow(response.sevenDay, id: "seven-day", label: "7-day window"),
-                makeWindow(response.sevenDaySonnet, id: "seven-day-sonnet", label: "7-day Sonnet"),
-                makeWindow(response.sevenDayOpus, id: "seven-day-opus", label: "7-day Opus")
-            ].compactMap { $0 }
-
-            guard !windows.isEmpty else {
-                return .unavailable(message: ProviderFailureMessage.transport(
-                    .invalidPayload,
-                    provider: "Claude",
-                    command: signInCommand
-                ))
-            }
-
-            let snapshot = UsageSnapshot(
+            let windows = response.windows
+            guard !windows.isEmpty else { throw UsageTransportError.invalidPayload }
+            return .usage(UsageSnapshot(
                 windows: windows,
-                updatedAt: Date(),
-                accountLabel: accountName.map { "Claude Code · \($0)" } ?? "Claude Code",
-                planLabel: nil,
-                sourceLabel: "Claude Code OAuth"
-            )
-            guard let modelUsage = await ompUsageSource?.anthropicModelUsage() else {
-                return .usage(snapshot)
-            }
-            return .usage(snapshot.withModelUsage(modelUsage))
+                updatedAt: now(),
+                accountLabel: accountLabel,
+                planLabel: planLabel,
+                sourceLabel: "Claude Code"
+            ))
         } catch is CancellationError {
             return .loading
-        } catch let error as UsageTransportError {
-            if error == .unauthorized {
-                credentialCache.reject(accessToken)
-            }
-            return .unavailable(message: ProviderFailureMessage.transport(
-                error,
-                provider: "Claude",
-                command: signInCommand
-            ))
         } catch {
-            return .unavailable(message: ProviderFailureMessage.transport(
-                .invalidPayload,
-                provider: "Claude",
-                command: signInCommand
-            ))
+            let error = error as? UsageTransportError ?? .invalidPayload
+            switch error {
+            case .unauthorized:
+                cache.reject(accessToken)
+            case let .rateLimited(retryAfter):
+                let wait = min(max(retryAfter ?? 0, Self.rateLimitWait.lowerBound), Self.rateLimitWait.upperBound)
+                cache.block(until: now().addingTimeInterval(wait))
+            default:
+                break
+            }
+            return .unavailable(ProviderFailure.claude(error, command: signInCommand))
         }
     }
 
-    private func loadOAuthCredentials(readKeychain: Bool = true) -> Result<ClaudeOAuthCredentials, CredentialReadIssue> {
-        let path = credentialsPath
+    private func loadOAuthCredentials() -> Result<ClaudeOAuthCredentials, CredentialReadIssue> {
         var readableFileWithoutOAuth = false
 
         if let data = credentials.data(relativePath: "\(configDirectory)/.credentials.json") {
             guard let envelope = try? JSONDecoder().decode(ClaudeCredentialEnvelope.self, from: data) else {
-                return .failure(.jsonUnreadable(path: path))
+                return .failure(.unreadable(location: credentialsPath))
             }
             if let oauth = envelope.oauth {
                 return .success(oauth)
@@ -295,11 +382,11 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
 
         if !keychainAccessEnabled {
             return .failure(readableFileWithoutOAuth
-                ? .accessTokenMissing(path: path)
+                ? .accessTokenMissing
                 : .keychainAuthorizationRequired)
         }
 
-        let cached = credentialCache.value()
+        let cached = cache.value()
         if case let .data(data) = cached,
            case let .success(oauth) = decodeKeychainCredentials(data),
            isUsableForAuthorization(oauth) {
@@ -308,9 +395,9 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
 
         // Claude Code rotates the token in Keychain; pick it up silently (never prompts).
         // An expired login is returned too, so fetch() says "expired" rather than asking for Keychain access.
-        if readKeychain, let data = keychainData(allowInteraction: false),
+        if let data = keychainData(allowInteraction: false),
            case let .success(oauth) = decodeKeychainCredentials(data) {
-            credentialCache.store(data)
+            cache.store(data)
             return .success(oauth)
         }
 
@@ -328,16 +415,16 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
         _ data: Data
     ) -> Result<ClaudeOAuthCredentials, CredentialReadIssue> {
         guard let envelope = try? JSONDecoder().decode(ClaudeCredentialEnvelope.self, from: data) else {
-            return .failure(.jsonUnreadable(path: "Claude Code Keychain item"))
+            return .failure(.unreadable(location: "the Keychain"))
         }
         guard let oauth = envelope.oauth,
               nonEmpty(oauth.accessToken) != nil else {
-            return .failure(.accessTokenMissing(path: "Claude Code Keychain item"))
+            return .failure(.accessTokenMissing)
         }
         return .success(oauth)
     }
 
-    var keychainAuthorizationFailure: String? { credentialCache.failureMessage() }
+    var keychainAuthorizationFailure: String? { cache.failureMessage() }
 
     private func keychainData(allowInteraction: Bool) -> Data? {
         do {
@@ -346,7 +433,7 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
             if allowInteraction {
                 let code = (error as NSError).code
                 let detail = SecCopyErrorMessageString(OSStatus(clamping: code), nil) as String? ?? "Unknown Security error"
-                credentialCache.setFailureMessage("macOS Keychain error \(code): \(detail)")
+                cache.setFailureMessage("macOS Keychain error \(code): \(detail)")
             }
             return nil
         }
@@ -417,10 +504,10 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
 
     @MainActor
     internal func authorizeKeychainAccess() -> Bool {
-        credentialCache.clear()
-        credentialCache.setFailureMessage(nil)
+        cache.clear()
+        cache.setFailureMessage(nil)
         guard let data = keychainData(allowInteraction: true) else {
-            credentialCache.storeUnavailable()
+            cache.storeUnavailable()
             return false
         }
 
@@ -429,46 +516,24 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
         case let .success(value):
             oauth = value
         case let .failure(issue):
-            credentialCache.setFailureMessage(ProviderFailureMessage.credential(issue, command: signInCommand))
-            credentialCache.storeUnavailable()
+            cache.setFailureMessage(ProviderFailure.credential(issue, command: signInCommand).message)
+            cache.storeUnavailable()
             return false
         }
         guard isUsableForAuthorization(oauth) else {
-            credentialCache.setFailureMessage("Keychain access succeeded, but the Claude login has expired or is invalid. Run \(signInCommand) and sign in again, then choose Use Keychain.")
-            credentialCache.storeUnavailable()
+            cache.setFailureMessage("Keychain access succeeded, but the Claude login has expired or is invalid. Run \(signInCommand) and sign in again, then choose Use Keychain.")
+            cache.storeUnavailable()
             return false
         }
 
-        credentialCache.store(data)
+        cache.store(data)
         defaults.value.set(true, forKey: Self.keychainAccessDefaultsKey)
         return true
     }
 
     internal func disableKeychainAccess() {
-        credentialCache.clear()
+        cache.clear()
         defaults.value.set(false, forKey: Self.keychainAccessDefaultsKey)
-    }
-
-    private func makeWindow(
-        _ window: ClaudeRateWindow?,
-        id: String,
-        label: String
-    ) -> UsageWindow? {
-        guard let window,
-              let utilization = window.utilization?.value,
-              utilization.isFinite else {
-            return nil
-        }
-
-        return UsageWindow(
-            id: id,
-            label: label,
-            used: min(max(utilization, 0), 100),
-            limit: 100,
-            unit: .percent,
-            resetDate: UsageDateParser.iso8601(window.resetsAt),
-            providerReportedPercentage: true
-        )
     }
 
     private func nonEmpty(_ value: String?) -> String? {
@@ -481,8 +546,33 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
         guard nonEmpty(oauth.accessToken) != nil else { return false }
         guard let expiresAt = oauth.expiresAt?.value else { return true }
         guard let expiryDate = UsageDateParser.epoch(expiresAt) else { return false }
-        return expiryDate > Date().addingTimeInterval(30)
+        return expiryDate > now().addingTimeInterval(30)
     }
+}
+
+private struct ClaudeSettingsFile: Decodable {
+    struct Account: Decodable {
+        let accountUuid: String?
+        let organizationUuid: String?
+        let emailAddress: String?
+        let organizationType: String?
+        let organizationRateLimitTier: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case accountUuid, organizationUuid, emailAddress, organizationType, organizationRateLimitTier
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            accountUuid = try? container.decode(String.self, forKey: .accountUuid)
+            organizationUuid = try? container.decode(String.self, forKey: .organizationUuid)
+            emailAddress = try? container.decode(String.self, forKey: .emailAddress)
+            organizationType = try? container.decode(String.self, forKey: .organizationType)
+            organizationRateLimitTier = try? container.decode(String.self, forKey: .organizationRateLimitTier)
+        }
+    }
+
+    let oauthAccount: Account?
 }
 
 private struct ClaudeCredentialEnvelope: Decodable, Sendable {
@@ -533,40 +623,156 @@ private struct ClaudeOAuthCredentials: Decodable, Sendable {
 }
 
 private struct ClaudeUsageResponse: Decodable, Sendable {
-    let fiveHour: ClaudeRateWindow?
-    let sevenDay: ClaudeRateWindow?
-    let sevenDaySonnet: ClaudeRateWindow?
-    let sevenDayOpus: ClaudeRateWindow?
+    /// Top-level limits first: they win over rows of the same window.
+    private let limits: [ClaudeLimit]
+    private let extraUsage: ClaudeExtraUsage?
 
     private enum CodingKeys: String, CodingKey {
         case fiveHour = "five_hour"
         case sevenDay = "seven_day"
         case sevenDaySonnet = "seven_day_sonnet"
         case sevenDayOpus = "seven_day_opus"
+        case limits
+        case extraUsage = "extra_usage"
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        fiveHour = try? container.decode(ClaudeRateWindow.self, forKey: .fiveHour)
-        sevenDay = try? container.decode(ClaudeRateWindow.self, forKey: .sevenDay)
-        sevenDaySonnet = try? container.decode(ClaudeRateWindow.self, forKey: .sevenDaySonnet)
-        sevenDayOpus = try? container.decode(ClaudeRateWindow.self, forKey: .sevenDayOpus)
+        func limit(_ key: CodingKeys, kind: ClaudeLimit.Kind, model: String? = nil) -> ClaudeLimit? {
+            guard var limit = try? container.decode(ClaudeLimit.self, forKey: key) else { return nil }
+            limit.kind = kind
+            limit.model = model
+            return limit
+        }
+        let topLevel = [
+            limit(.fiveHour, kind: .session),
+            limit(.sevenDay, kind: .weekly),
+            limit(.sevenDaySonnet, kind: .weeklyModel, model: "Sonnet"),
+            limit(.sevenDayOpus, kind: .weeklyModel, model: "Opus")
+        ].compactMap { $0 }
+        limits = topLevel + ((try? container.decode([ClaudeLimit].self, forKey: .limits)) ?? [])
+        extraUsage = try? container.decode(ClaudeExtraUsage.self, forKey: .extraUsage)
+    }
+
+    var windows: [UsageWindow] {
+        var windows: [UsageWindow] = []
+        for kind in ClaudeLimit.Kind.allCases {
+            for limit in limits where limit.kind == kind {
+                guard let window = limit.window, !windows.contains(where: { $0.id == window.id }) else { continue }
+                windows.append(window)
+            }
+        }
+        if let extra = extraUsage?.window { windows.append(extra) }
+        return windows
     }
 }
 
-private struct ClaudeRateWindow: Decodable, Sendable {
-    let utilization: FlexibleDouble?
-    let resetsAt: String?
+private struct ClaudeLimit: Decodable, Sendable {
+    enum Kind: String, CaseIterable, Decodable, Sendable {
+        case session
+        case weekly = "weekly_all"
+        case weeklyModel = "weekly_scoped"
+    }
+
+    private struct Scope: Decodable {
+        struct Model: Decodable {
+            let displayName: String?
+
+            private enum CodingKeys: String, CodingKey {
+                case displayName = "display_name"
+            }
+        }
+
+        let model: Model?
+    }
+
+    var kind: Kind?
+    var model: String?
+    private let percent: Double?
+    private let resetsAt: String?
 
     private enum CodingKeys: String, CodingKey {
-        case utilization
+        case kind, percent, utilization, scope
         case resetsAt = "resets_at"
+    }
+
+    /// Never throws, so one malformed row does not cost the others.
+    init(from decoder: Decoder) {
+        let container = try? decoder.container(keyedBy: CodingKeys.self)
+        kind = try? container?.decode(Kind.self, forKey: .kind)
+        model = (try? container?.decode(Scope.self, forKey: .scope))?.model?.displayName
+        percent = (try? container?.decode(FlexibleDouble.self, forKey: .utilization))?.value
+            ?? (try? container?.decode(FlexibleDouble.self, forKey: .percent))?.value
+        resetsAt = try? container?.decode(String.self, forKey: .resetsAt)
+    }
+
+    /// IDs match OMP's, so history and alerts carry over when the source changes.
+    var window: UsageWindow? {
+        switch kind {
+        case .session:
+            return window(id: "anthropic:5h", label: "5-hour", periodSeconds: 18_000)
+        case .weekly:
+            return window(id: "anthropic:7d", label: "Weekly", periodSeconds: 604_800)
+        case .weeklyModel:
+            guard let name = model?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+            let slug = name.lowercased().replacing(/[^a-z0-9]+/, with: "-")
+            return window(id: "anthropic:7d:\(slug)", label: "Weekly · \(name)", periodSeconds: 604_800)
+        case nil:
+            return nil
+        }
+    }
+
+    private func window(id: String, label: String, periodSeconds: Double) -> UsageWindow? {
+        guard let percent else { return nil }
+        return UsageWindow(
+            id: id,
+            label: label,
+            used: min(max(percent, 0), 100),
+            limit: 100,
+            unit: .percent,
+            resetDate: UsageDateParser.iso8601(resetsAt),
+            periodSeconds: periodSeconds
+        )
+    }
+}
+
+private struct ClaudeExtraUsage: Decodable, Sendable {
+    private let isEnabled: Bool?
+    private let monthlyLimit: Double?
+    private let usedCredits: Double?
+    private let decimalPlaces: Double?
+    private let currency: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled = "is_enabled"
+        case monthlyLimit = "monthly_limit"
+        case usedCredits = "used_credits"
+        case decimalPlaces = "decimal_places"
+        case currency
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        utilization = try? container.decode(FlexibleDouble.self, forKey: .utilization)
-        resetsAt = try? container.decode(String.self, forKey: .resetsAt)
+        isEnabled = try? container.decode(Bool.self, forKey: .isEnabled)
+        monthlyLimit = (try? container.decode(FlexibleDouble.self, forKey: .monthlyLimit))?.value
+        usedCredits = (try? container.decode(FlexibleDouble.self, forKey: .usedCredits))?.value
+        decimalPlaces = (try? container.decode(FlexibleDouble.self, forKey: .decimalPlaces))?.value
+        currency = try? container.decode(String.self, forKey: .currency)
+    }
+
+    var window: UsageWindow? {
+        let places = decimalPlaces ?? 2
+        guard isEnabled == true, currency?.uppercased() == "USD", (0...6).contains(places),
+              let monthlyLimit, monthlyLimit > 0, let usedCredits else { return nil }
+        let unitsPerDollar = pow(10, places)
+        return UsageWindow(
+            id: "anthropic:extra",
+            label: "Extra usage",
+            used: max(usedCredits, 0) / unitsPerDollar,
+            limit: monthlyLimit / unitsPerDollar,
+            unit: .currency,
+            resetDate: nil
+        )
     }
 }
 

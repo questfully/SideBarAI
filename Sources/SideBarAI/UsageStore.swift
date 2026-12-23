@@ -4,777 +4,525 @@ import Observation
 @MainActor
 @Observable
 final class UsageStore {
-    private static let hiddenProvidersDefaultsKey = "SideBarAI.hiddenProviders"
-    private static let disabledProvidersDefaultsKey = "SideBarAI.disabledProviders"
-    private static let refreshScheduleDefaultsKey = "SideBarAI.refreshSchedule"
-    private static let sidebarStartupModeDefaultsKey = "SideBarAI.sidebarStartupMode"
-    private static let sidebarEdgeDefaultsKey = "SideBarAI.sidebarEdge"
-    private static let liquidGlassEnabledDefaultsKey = "SideBarAI.liquidGlassEnabled"
-    private static let slimRailEnabledDefaultsKey = "SideBarAI.slimRailEnabled"
-    private static let rememberedSidebarVisibleDefaultsKey = "SideBarAI.rememberedSidebarVisible"
-    private static let rememberedSidebarExpandedDefaultsKey = "SideBarAI.rememberedSidebarExpanded"
-    private static let consolidateCodexUsageDefaultsKey = "SideBarAI.consolidateCodexUsage"
-    private static let quotaAlertsEnabledDefaultsKey = "SideBarAI.quotaAlertsEnabled"
-    static let automaticRefreshInterval: Duration = .seconds(5 * 60)
+    let settings: AppSettings
+    /// Set its `onOpen` to react to a clicked alert.
+    let alertDelivery: any QuotaAlertDelivering
 
-    private(set) var records: [ProviderRecord]
-    private(set) var hiddenProviders: Set<Provider>
-    private(set) var disabledProviders: Set<Provider>
-    private(set) var refreshSchedule: RefreshSchedule
-    private(set) var sidebarStartupMode: SidebarStartupMode
-    private(set) var sidebarEdge: SidebarEdge
-    private(set) var liquidGlassEnabled: Bool
-    private(set) var slimRailEnabled: Bool
-    private(set) var rememberedSidebarVisible: Bool
-    private(set) var rememberedSidebarExpanded: Bool
-    private(set) var consolidateCodexUsage: Bool
-    private(set) var launchAtLoginSupported: Bool
-    private(set) var launchAtLoginEnabled: Bool
-    private(set) var launchAtLoginMessage: String?
-    private(set) var isRefreshing: Bool
-    private(set) var lastRefreshAttempt: Date?
-    private(set) var lastRefreshCompleted: Date?
-    private(set) var claudeKeychainAccessEnabled: Bool
-    private(set) var claudeKeychainAuthorizedForRun: Bool
-    private(set) var keychainAuthorizationMessage: String?
-    private(set) var quotaAlertsEnabled: Bool
-    private(set) var isQuotaAlertAuthorizationPending: Bool
-    private(set) var quotaAlertsAuthorizationMessage: String?
-    private(set) var usageHistory: UsageHistory
+    /// Enabled providers only.
+    private(set) var records: [ProviderRecord] = []
+    /// nil until the first scan, or when switched off.
+    private(set) var localUsage: LocalUsageReport?
+    private(set) var history: WindowHistory
+    private(set) var isRefreshing = false
+    private(set) var lastChecked: Date?
+    private(set) var isRequestingAlertPermission = false
+    private(set) var alertMessage: String?
+    private(set) var claudeKeychainEnabled: Bool
+    private(set) var claudeKeychainAuthorized: Bool
+    private(set) var claudeKeychainMessage: String?
+
+    private let fixed: [Entry]
+    private let discover: (@Sendable () async throws -> [any UsageProviderAdapter])?
+    private let localUsageIndex: LocalUsageIndex?
 
     @ObservationIgnored
-    private var adapters: [any UsageProviderAdapter]
-
-    @ObservationIgnored
-    private var adapterRecordIDs: [String]
-
-    @ObservationIgnored
-    private let codexAdaptersFactory: (@MainActor () async throws -> [any UsageProviderAdapter])?
-
-    @ObservationIgnored
-    private let defaults: UserDefaults
-
-    @ObservationIgnored
-    private let quotaAlertDelivery: any QuotaAlertDelivering
-
-    @ObservationIgnored
-    private let launchAtLoginManager: any LaunchAtLoginManaging
-
-    @ObservationIgnored
-    private var quotaAlertEvaluator: QuotaAlertEvaluator
+    private var discovered: [Entry] = []
 
     @ObservationIgnored
     private var refreshTask: Task<Void, Never>?
 
     @ObservationIgnored
-    private var automaticRefreshTask: Task<Void, Never>?
-
-    @ObservationIgnored
-    private var quotaAlertAuthorizationTask: Task<Void, Never>?
-
-    @ObservationIgnored
-    private var quotaAlertDeliveryTask: Task<Void, Never>?
-
     private var refreshGeneration = 0
-    private var quotaAlertAuthorizationGeneration = 0
-    private var quotaAlertDeliveryGeneration = 0
-    private var isShuttingDown = false
+
+    @ObservationIgnored
+    private var lastCheckStarted: Date?
+
+    @ObservationIgnored
+    private var nextCheckTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var isPaused = false
+
+    @ObservationIgnored
+    private var isShutDown = false
+
+    @ObservationIgnored
+    private var localUsageTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var localUsageErasure: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var alertEvaluator: QuotaAlertEvaluator
+
+    @ObservationIgnored
+    private var alertPermissionTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var alertPermissionGeneration = 0
+
+    @ObservationIgnored
+    private var alertDeliveryTask: Task<Void, Never>?
+
+    @ObservationIgnored
+    private var alertDeliveryGeneration = 0
 
     init(
-        adapters: [any UsageProviderAdapter]? = nil,
-        defaults: UserDefaults = .standard,
-        refreshInterval: Duration? = nil,
-        quotaAlertDelivery: any QuotaAlertDelivering = UnavailableQuotaAlertDelivery(),
-        launchAtLoginManager: any LaunchAtLoginManaging = UnavailableLaunchAtLoginManager(),
-        codexAdaptersFactory: (@MainActor () async throws -> [any UsageProviderAdapter])? = nil
+        adapters: [any UsageProviderAdapter],
+        discover: (@Sendable () async throws -> [any UsageProviderAdapter])? = nil,
+        localUsageIndex: LocalUsageIndex? = nil,
+        settings: AppSettings,
+        alertDelivery: any QuotaAlertDelivering = UnavailableQuotaAlertDelivery()
     ) {
-        let resolvedAdapters: [any UsageProviderAdapter]
-        if let adapters {
-            // Injected adapters are fixed unless their caller explicitly opts into discovery.
-            resolvedAdapters = adapters
-            self.codexAdaptersFactory = codexAdaptersFactory
-        } else {
-            // Keep HTTP and OMP caches shared across providers and account rediscovery.
-            let client = UsageHTTPClient()
-            let ompUsageSource = OMPUsageSource()
-            resolvedAdapters = DefaultUsageAdapters.makeNonCodex(http: client, ompUsageSource: ompUsageSource)
-            self.codexAdaptersFactory = codexAdaptersFactory ?? {
-                try await DefaultUsageAdapters.makeCodex(ompUsageSource: ompUsageSource)
-            }
-        }
-        let adapters = resolvedAdapters
-        self.adapters = adapters
-        self.adapterRecordIDs = Self.uniqueRecordIDs(for: adapters)
-        self.defaults = defaults
-        self.quotaAlertDelivery = quotaAlertDelivery
-        self.launchAtLoginManager = launchAtLoginManager
-        self.quotaAlertEvaluator = QuotaAlertEvaluator(defaults: defaults)
-        self.usageHistory = UsageHistory(defaults: defaults)
-        self.hiddenProviders = Self.loadProviders(
-            from: defaults,
-            key: Self.hiddenProvidersDefaultsKey
-        )
-        let disabledProviders = Self.loadProviders(
-            from: defaults,
-            key: Self.disabledProvidersDefaultsKey
-        )
-        self.disabledProviders = disabledProviders
-        self.refreshSchedule = Self.loadRefreshSchedule(from: defaults)
-        self.sidebarStartupMode = Self.loadSidebarStartupMode(from: defaults)
-        self.sidebarEdge = Self.loadSidebarEdge(from: defaults)
-        self.liquidGlassEnabled = Self.loadBool(
-            from: defaults,
-            key: Self.liquidGlassEnabledDefaultsKey,
-            defaultValue: false
-        )
-        self.slimRailEnabled = Self.loadBool(
-            from: defaults,
-            key: Self.slimRailEnabledDefaultsKey,
-            defaultValue: false
-        )
-        self.rememberedSidebarVisible = Self.loadBool(
-            from: defaults,
-            key: Self.rememberedSidebarVisibleDefaultsKey,
-            defaultValue: true
-        )
-        self.rememberedSidebarExpanded = Self.loadBool(
-            from: defaults,
-            key: Self.rememberedSidebarExpandedDefaultsKey,
-            defaultValue: false
-        )
-        self.consolidateCodexUsage = Self.loadBool(
-            from: defaults,
-            key: Self.consolidateCodexUsageDefaultsKey,
-            defaultValue: false
-        )
-        self.launchAtLoginSupported = launchAtLoginManager.isSupported
-        self.launchAtLoginEnabled = launchAtLoginManager.isEnabled
-        self.launchAtLoginMessage = nil
-        let claudeAdapters = adapters.compactMap { $0 as? ClaudeUsageAdapter }
-        self.claudeKeychainAccessEnabled = claudeAdapters.first?.keychainAccessEnabled ?? false
-        self.claudeKeychainAuthorizedForRun = !claudeAdapters.isEmpty
-            && claudeAdapters.allSatisfy(\.keychainAccessAuthorizedForRun)
-        let adapterRecordIDs = self.adapterRecordIDs
-        self.records = adapters.enumerated().map { index, adapter in
-            Self.makeRecord(
-                from: adapter,
-                recordID: adapterRecordIDs[index],
-                enabled: !disabledProviders.contains(adapter.provider)
-            )
-        }
-        self.isRefreshing = false
-        self.lastRefreshAttempt = nil
-        self.lastRefreshCompleted = nil
-        self.keychainAuthorizationMessage = nil
-        self.quotaAlertsEnabled = defaults.bool(forKey: Self.quotaAlertsEnabledDefaultsKey)
-        self.isQuotaAlertAuthorizationPending = false
-        self.quotaAlertsAuthorizationMessage = nil
+        self.settings = settings
+        self.alertDelivery = alertDelivery
+        self.discover = discover
+        self.localUsageIndex = localUsageIndex
+        fixed = Self.entries(for: adapters)
+        history = WindowHistory(defaults: settings.defaults)
+        alertEvaluator = QuotaAlertEvaluator(defaults: settings.defaults)
+        let claude = adapters.compactMap { $0 as? ClaudeUsageAdapter }
+        claudeKeychainEnabled = claude.first?.keychainAccessEnabled ?? false
+        claudeKeychainAuthorized = !claude.isEmpty && claude.allSatisfy(\.keychainAccessAuthorizedForRun)
+
         refresh()
-        if let interval = refreshInterval ?? refreshSchedule.interval {
-            startAutomaticRefresh(every: interval)
-        }
-        if defaults.object(forKey: Self.quotaAlertsEnabledDefaultsKey) == nil {
-            quotaAlertAuthorizationTask = Task { @MainActor [weak self] in
-                guard let self, !Task.isCancelled else { return }
-                await self.setQuotaAlertsEnabled(true)
+        if !settings.hasDecidedAlerts {
+            alertPermissionTask = Task { [weak self] in
+                guard !Task.isCancelled else { return }
+                await self?.setAlertsEnabled(true)
             }
         }
     }
 
-    func record(for provider: Provider) -> ProviderRecord? {
-        let providerRecords = records(for: provider)
-        return providerRecords.first(where: \.isActive) ?? providerRecords.first
+    static func live(settings: AppSettings) -> UsageStore {
+        let adapters = DefaultUsageAdapters.make()
+        return UsageStore(
+            adapters: adapters.fixed,
+            discover: adapters.discover,
+            localUsageIndex: .live(),
+            settings: settings,
+            alertDelivery: DefaultQuotaAlertDelivery.make()
+        )
     }
 
-    func records(for provider: Provider) -> [ProviderRecord] {
-        ProviderRecord.presentationOrder(records.filter { $0.provider == provider })
-    }
-
-    var orderedRecords: [ProviderRecord] {
+    var accounts: [ProviderRecord] {
         ProviderRecord.presentationOrder(records)
     }
 
-    var visibleRecords: [ProviderRecord] {
-        ProviderRecord.presentationOrder(records.filter { !hiddenProviders.contains($0.provider) })
+    var shownRecords: [ProviderRecord] {
+        let shown = accounts.filter { settings.isShown($0) }
+        return settings.consolidateCodex ? ProviderRecord.consolidatedCodexPresentation(shown) : shown
     }
 
-    var presentationRecords: [ProviderRecord] {
-        guard consolidateCodexUsage else { return visibleRecords }
-        return ProviderRecord.consolidatedCodexPresentation(visibleRecords)
+    var readings: [ProviderRecord] {
+        shownRecords.filter { $0.state.problem == nil }
     }
 
-    var compactRecords: [ProviderRecord] {
-        ProviderRecord.compactRailOrder(presentationRecords)
-    }
-
-    func isProviderVisible(_ provider: Provider) -> Bool {
-        !hiddenProviders.contains(provider)
-    }
-
-    func setProviderVisible(_ isVisible: Bool, for provider: Provider) {
-        if isVisible {
-            hiddenProviders.remove(provider)
-        } else {
-            hiddenProviders.insert(provider)
+    var problems: [ProviderRecord] {
+        shownRecords.filter { record in
+            record.state.problem.map { $0.kind != .notInstalled } ?? false
         }
-
-        defaults.set(
-            hiddenProviders.map { $0.rawValue }.sorted(),
-            forKey: Self.hiddenProvidersDefaultsKey
-        )
     }
 
-    func isProviderEnabled(_ provider: Provider) -> Bool {
-        !disabledProviders.contains(provider)
+    func localUsage(for record: ProviderRecord) -> LocalUsageReport? {
+        guard let report = localUsage?.owned(by: record.localOwners), !report.rows.isEmpty else { return nil }
+        return report
     }
 
-    func setProviderEnabled(_ isEnabled: Bool, for provider: Provider) {
-        if isEnabled {
-            disabledProviders.remove(provider)
+    func setProviderEnabled(_ enabled: Bool, for provider: Provider) {
+        if enabled {
+            settings.disabledProviders.remove(provider)
         } else {
-            disabledProviders.insert(provider)
+            settings.disabledProviders.insert(provider)
+            discovered.removeAll { $0.adapter.provider == provider }
         }
-        defaults.set(
-            disabledProviders.map(\.rawValue).sorted(),
-            forKey: Self.disabledProvidersDefaultsKey
-        )
         refresh()
-    }
-
-    func setRefreshSchedule(_ schedule: RefreshSchedule) {
-        guard refreshSchedule != schedule else { return }
-        refreshSchedule = schedule
-        defaults.set(schedule.rawValue, forKey: Self.refreshScheduleDefaultsKey)
-        automaticRefreshTask?.cancel()
-        automaticRefreshTask = nil
-        if let interval = schedule.interval {
-            startAutomaticRefresh(every: interval)
-        }
-    }
-
-    func setSidebarStartupMode(_ mode: SidebarStartupMode) {
-        sidebarStartupMode = mode
-        defaults.set(mode.rawValue, forKey: Self.sidebarStartupModeDefaultsKey)
-    }
-
-    func setSidebarEdge(_ edge: SidebarEdge) {
-        guard sidebarEdge != edge else { return }
-        sidebarEdge = edge
-        defaults.set(edge.rawValue, forKey: Self.sidebarEdgeDefaultsKey)
-    }
-
-    func setLiquidGlassEnabled(_ enabled: Bool) {
-        guard liquidGlassEnabled != enabled else { return }
-        liquidGlassEnabled = enabled
-        defaults.set(enabled, forKey: Self.liquidGlassEnabledDefaultsKey)
-    }
-
-    func setSlimRailEnabled(_ enabled: Bool) {
-        guard slimRailEnabled != enabled else { return }
-        slimRailEnabled = enabled
-        defaults.set(enabled, forKey: Self.slimRailEnabledDefaultsKey)
-    }
-
-    func setConsolidateCodexUsage(_ enabled: Bool) {
-        guard consolidateCodexUsage != enabled else { return }
-        consolidateCodexUsage = enabled
-        defaults.set(enabled, forKey: Self.consolidateCodexUsageDefaultsKey)
-    }
-
-    var startupSidebarState: SidebarPresentationState {
-        switch sidebarStartupMode {
-        case .remember:
-            SidebarPresentationState(
-                isVisible: rememberedSidebarVisible,
-                isExpanded: rememberedSidebarVisible && rememberedSidebarExpanded
-            )
-        case .hidden:
-            SidebarPresentationState(isVisible: false, isExpanded: false)
-        case .compact:
-            SidebarPresentationState(isVisible: true, isExpanded: false)
-        case .expanded:
-            SidebarPresentationState(isVisible: true, isExpanded: true)
-        }
-    }
-
-    func rememberSidebarState(isVisible: Bool, isExpanded: Bool) {
-        rememberedSidebarVisible = isVisible
-        rememberedSidebarExpanded = isVisible && isExpanded
-        defaults.set(isVisible, forKey: Self.rememberedSidebarVisibleDefaultsKey)
-        defaults.set(
-            rememberedSidebarExpanded,
-            forKey: Self.rememberedSidebarExpandedDefaultsKey
-        )
-    }
-
-    func refreshLaunchAtLoginStatus() {
-        launchAtLoginSupported = launchAtLoginManager.isSupported
-        launchAtLoginEnabled = launchAtLoginManager.isEnabled
-        if !launchAtLoginSupported {
-            launchAtLoginMessage = "Available when SideBarAI is installed as a macOS app."
-        } else if launchAtLoginManager.requiresApproval {
-            launchAtLoginMessage = "Approval is required in System Settings → Login Items."
-        } else {
-            launchAtLoginMessage = nil
-        }
-    }
-
-    func setLaunchAtLoginEnabled(_ enabled: Bool) {
-        guard launchAtLoginManager.isSupported else {
-            refreshLaunchAtLoginStatus()
-            return
-        }
-
-        do {
-            try launchAtLoginManager.setEnabled(enabled)
-            refreshLaunchAtLoginStatus()
-        } catch {
-            refreshLaunchAtLoginStatus()
-            launchAtLoginMessage = "Could not update Login Items: \(error.localizedDescription)"
-        }
-    }
-
-    func authorizeClaudeKeychain() {
-        let claudeAdapters = adapters.compactMap { $0 as? ClaudeUsageAdapter }
-        guard !claudeAdapters.isEmpty else {
-            keychainAuthorizationMessage = "Claude Keychain adapter is unavailable."
-            return
-        }
-
-        // Each Claude login is its own Keychain item, so each may prompt once.
-        let failed = claudeAdapters.filter { !$0.authorizeKeychainAccess() }
-        if failed.count < claudeAdapters.count {
-            claudeKeychainAccessEnabled = true
-            refresh()
-        }
-        claudeKeychainAuthorizedForRun = failed.isEmpty
-        if failed.isEmpty {
-            keychainAuthorizationMessage = "Enabled for this run. SideBarAI will reuse this credential without accessing Keychain during refreshes."
-        } else {
-            let failure = failed.first?.keychainAuthorizationFailure
-                ?? "Claude Keychain access was not authorized. Allow access and try again."
-            keychainAuthorizationMessage = claudeAdapters.count > 1
-                ? "\(failed.map { $0.accountLabel ?? "default" }.joined(separator: ", ")): \(failure)"
-                : failure
-        }
-    }
-
-    func disableClaudeKeychainAccess() {
-        let claudeAdapters = adapters.compactMap { $0 as? ClaudeUsageAdapter }
-        guard !claudeAdapters.isEmpty else {
-            keychainAuthorizationMessage = "Claude Keychain adapter is unavailable."
-            return
-        }
-
-        claudeAdapters.forEach { $0.disableKeychainAccess() }
-        claudeKeychainAccessEnabled = false
-        claudeKeychainAuthorizedForRun = false
-        keychainAuthorizationMessage = "Disabled. SideBarAI will not read the Claude Keychain item."
-        refresh()
-    }
-
-    func setQuotaAlertsEnabled(_ enabled: Bool) async {
-        guard !isShuttingDown else { return }
-
-        if !enabled {
-            quotaAlertAuthorizationGeneration &+= 1
-            quotaAlertAuthorizationTask?.cancel()
-            quotaAlertAuthorizationTask = nil
-            quotaAlertDeliveryGeneration &+= 1
-            quotaAlertDeliveryTask?.cancel()
-            quotaAlertDeliveryTask = nil
-            quotaAlertEvaluator.cancelPendingDeliveries()
-            isQuotaAlertAuthorizationPending = false
-            quotaAlertsEnabled = false
-            quotaAlertsAuthorizationMessage = nil
-            defaults.set(false, forKey: Self.quotaAlertsEnabledDefaultsKey)
-            return
-        }
-
-        guard !isQuotaAlertAuthorizationPending else { return }
-        quotaAlertAuthorizationGeneration &+= 1
-        let authorizationGeneration = quotaAlertAuthorizationGeneration
-        isQuotaAlertAuthorizationPending = true
-        quotaAlertsAuthorizationMessage = nil
-        let granted = await quotaAlertDelivery.requestAuthorization()
-
-        guard !Task.isCancelled,
-              !isShuttingDown,
-              authorizationGeneration == quotaAlertAuthorizationGeneration else {
-            if authorizationGeneration == quotaAlertAuthorizationGeneration {
-                isQuotaAlertAuthorizationPending = false
-            }
-            return
-        }
-
-        isQuotaAlertAuthorizationPending = false
-        quotaAlertsEnabled = granted
-        defaults.set(granted, forKey: Self.quotaAlertsEnabledDefaultsKey)
-
-        if granted {
-            quotaAlertsAuthorizationMessage = "Quota alerts enabled."
-            deliverQuotaAlertsIfNeeded()
-        } else {
-            quotaAlertsAuthorizationMessage = "Notifications are not allowed. Enable them in System Settings."
-        }
     }
 
     func refresh() {
-        guard !isShuttingDown else { return }
+        guard !isShutDown else { return }
         refreshTask?.cancel()
+        nextCheckTask?.cancel()
         refreshGeneration &+= 1
         let generation = refreshGeneration
-
         isRefreshing = true
-        lastRefreshAttempt = Date()
-        let previousRecords = Dictionary(uniqueKeysWithValues: records.map { ($0.recordID, $0) })
-        records = adapters.enumerated().map { index, adapter in
-            var record = Self.makeRecord(
-                from: adapter,
-                recordID: adapterRecordIDs[index],
-                enabled: isProviderEnabled(adapter.provider)
-            )
-            if record.isEnabled, let previous = previousRecords[record.recordID],
-               previous.isEnabled, case .usage = previous.state {
-                record.state = previous.state
-            }
-            return record
-        }
-        if codexAdaptersFactory != nil, records(for: .chatgpt).isEmpty {
-            records.insert(codexDiscoveryRecord(state: .loading), at: 0)
-        }
+        lastCheckStarted = Date()
+        rebuildRecords()
+        scanLocalUsage()
 
-        // Start other providers immediately; OMP discovery must not gate their publication.
-        let enabledAdapters = adapters.enumerated().compactMap { index, adapter -> AdapterEntry? in
-            guard isProviderEnabled(adapter.provider),
-                  codexAdaptersFactory == nil || adapter.provider != .chatgpt else { return nil }
-            return AdapterEntry(adapter: adapter, recordID: adapterRecordIDs[index])
-        }
-        let factory = codexAdaptersFactory
-        guard factory != nil || !enabledAdapters.isEmpty else {
-            isRefreshing = false
-            lastRefreshCompleted = Date()
-            return
-        }
-        refreshTask = Task { @MainActor [weak self] in
-            guard !Task.isCancelled, let self,
-                  self.isCurrentRefresh(generation) else { return }
-            await withTaskGroup(of: RefreshResult.self) { group in
-                for entry in enabledAdapters {
-                    group.addTask {
-                        .fetched(AdapterResult(recordID: entry.recordID, state: await entry.adapter.fetch()))
-                    }
+        let entries = fixed.filter { isEnabled($0.adapter.provider) }
+        let discover = self.discover
+        refreshTask = Task { [weak self] in
+            guard !Task.isCancelled, let self else { return }
+            await withTaskGroup(of: CheckResult.self) { group in
+                for entry in entries {
+                    group.addTask { await entry.check() }
                 }
-                if factory != nil {
-                    group.addTask { @Sendable [weak self] in
-                        await self?.discoverCodexAdapters(generation: generation) ?? .discarded
-                    }
+                // Listing OMP's accounts can be slow, so it must not hold up the others.
+                if let discover {
+                    group.addTask { await CheckResult(discovering: discover) }
                 }
 
                 for await result in group {
-                    guard !Task.isCancelled, self.isCurrentRefresh(generation) else {
+                    // Adapters can ignore cancellation; never apply what an older check still returns.
+                    guard self.refreshGeneration == generation else {
                         group.cancelAll()
                         return
                     }
                     switch result {
-                    case let .discovered(codexAdapters):
-                        self.replaceCodexAdapters(codexAdapters)
-                        for (index, adapter) in self.adapters.enumerated()
-                        where adapter.provider == .chatgpt && self.isProviderEnabled(.chatgpt) {
-                            let entry = AdapterEntry(adapter: adapter, recordID: self.adapterRecordIDs[index])
-                            group.addTask {
-                                .fetched(AdapterResult(recordID: entry.recordID, state: await entry.adapter.fetch()))
-                            }
+                    case let .fetched(entry, state):
+                        self.apply(state, from: entry)
+                        self.synchronizeClaudeKeychain()
+                    case let .discovered(adapters):
+                        self.replaceDiscovered(with: adapters)
+                        for entry in self.discovered {
+                            group.addTask { await entry.check() }
                         }
-                    case let .discoveryFailed(message):
-                        // Keep known identities and adapters for recovery, but do not display old quota as current.
-                        for index in self.records.indices where self.records[index].provider == .chatgpt {
-                            if self.records[index].isEnabled {
-                                self.records[index].state = .unavailable(message: message)
-                            }
-                        }
-                        if self.adapters.allSatisfy({ $0.provider != .chatgpt }) {
-                            self.records.removeAll { $0.provider == .chatgpt }
-                            self.records.insert(self.codexDiscoveryRecord(
-                                state: .unavailable(message: message), discoveryFailed: true
-                            ), at: 0)
-                        }
-                    case let .fetched(result):
-                        guard let index = self.records.firstIndex(where: { $0.recordID == result.recordID }) else {
-                            continue
-                        }
-                        // A fetch can pick up new credentials; re-read the cheap, cached status.
-                        if let adapterIndex = self.adapterRecordIDs.firstIndex(of: result.recordID) {
-                            let adapter = self.adapters[adapterIndex]
-                            self.records[index] = Self.makeRecord(
-                                from: adapter, recordID: result.recordID,
-                                enabled: self.isProviderEnabled(adapter.provider)
-                            )
-                        }
-                        self.records[index].state = result.state
-                        self.synchronizeClaudeKeychainAuthorization()
-                    case .discarded:
+                    case let .discoveryFailed(problem):
+                        self.discoveryFailed(problem)
+                    case .discoveryCancelled:
                         break
                     }
                 }
             }
 
-            guard !Task.isCancelled, self.isCurrentRefresh(generation) else { return }
-            self.isRefreshing = false
-            self.lastRefreshCompleted = Date()
-            // The consolidated Codex card exists only at presentation time, so sample it here too.
-            self.usageHistory.record(self.records + ProviderRecord.consolidatedCodexPresentation(
-                self.records.filter { $0.provider == .chatgpt }
-            ))
-            self.deliverQuotaAlertsIfNeeded()
+            guard self.refreshGeneration == generation else { return }
+            self.finishRefresh()
         }
     }
 
-    private func discoverCodexAdapters(generation: Int) async -> RefreshResult {
-        guard !Task.isCancelled, isCurrentRefresh(generation),
-              let factory = codexAdaptersFactory else { return .discarded }
-        let result: RefreshResult
-        do {
-            result = .discovered(try await factory().filter { $0.provider == .chatgpt })
-        } catch {
-            result = .discoveryFailed("OMP Codex account discovery failed. \(CodexUsageAdapter.failureMessage(for: error))")
-        }
-        // Cancellation can be ignored by a runner; never apply its stale membership.
-        guard !Task.isCancelled, isCurrentRefresh(generation) else { return .discarded }
-        return result
+    private func finishRefresh() {
+        isRefreshing = false
+        lastChecked = Date()
+        // The merged Codex card exists only when shown, so sample it here too.
+        let codex = records.filter { $0.provider == .chatgpt && settings.isShown($0) }
+        history.record(records + (codex.count > 1 ? ProviderRecord.consolidatedCodexPresentation(codex) : []))
+        deliverAlerts()
+        scheduleNextCheck()
     }
 
-
-    private func isCurrentRefresh(_ generation: Int) -> Bool {
-        !isShuttingDown && refreshGeneration == generation
+    private func isEnabled(_ provider: Provider) -> Bool {
+        !settings.disabledProviders.contains(provider)
     }
 
-    private func replaceCodexAdapters(_ codexAdapters: [any UsageProviderAdapter]) {
-        // Preserve Claude's per-run Keychain authorization and shared OMP cache lifetime.
-        adapters = codexAdapters + adapters.filter { $0.provider != .chatgpt }
-        adapterRecordIDs = Self.uniqueRecordIDs(for: adapters)
+    /// One record per adapter in use; each keeps what it already showed.
+    /// `codexPlaceholder` is the new state of the record that stands in while OMP reports no Codex account.
+    private func rebuildRecords(codexPlaceholder: ProviderState? = nil) {
         let previous = Dictionary(uniqueKeysWithValues: records.map { ($0.recordID, $0) })
-        let codexRecords = codexAdapters.enumerated().map { index, adapter in
-            var record = Self.makeRecord(
-                from: adapter, recordID: adapterRecordIDs[index], enabled: isProviderEnabled(.chatgpt)
-            )
-            if record.isEnabled, let old = previous[record.recordID],
-               old.isEnabled, case .usage = old.state {
-                record.state = old.state
-            }
-            return record
-        }
-        records = codexRecords + records.filter { $0.provider != .chatgpt }
-        if codexRecords.isEmpty {
-            records.insert(codexDiscoveryRecord(state: .unavailable(
-                message: "No Codex accounts found in OMP. Open `omp` and use /login to add Codex accounts, then refresh."
-            )), at: 0)
-        }
+        records = (discovered + fixed)
+            .filter { isEnabled($0.adapter.provider) }
+            .map { $0.record(continuing: previous[$0.recordID]) }
+
+        guard discover != nil, isEnabled(.chatgpt), !records.contains(where: { $0.provider == .chatgpt }) else { return }
+        let placeholderID = Provider.chatgpt.rawValue
+        let state = codexPlaceholder ?? previous[placeholderID]?.state ?? .loading
+        records.insert(ProviderRecord(recordID: placeholderID, provider: .chatgpt, state: state), at: 0)
     }
 
-    private func codexDiscoveryRecord(state: ProviderState, discoveryFailed: Bool = false) -> ProviderRecord {
-        let enabled = isProviderEnabled(.chatgpt)
-        return ProviderRecord(
-            recordID: Provider.chatgpt.rawValue,
-            provider: .chatgpt,
-            isEnabled: enabled,
-            hasUsableCredentials: enabled && discoveryFailed,
-            state: enabled ? state : .unavailable(message: "Disabled in Settings.")
+    private func replaceDiscovered(with adapters: [any UsageProviderAdapter]) {
+        discovered = Self.entries(
+            for: adapters.filter { isEnabled($0.provider) },
+            avoiding: Set(fixed.map(\.recordID))
         )
+        rebuildRecords(codexPlaceholder: .unavailable(UsageProblem(
+            kind: .notInstalled,
+            message: "No Codex account yet. Open omp and run /login.",
+            command: "omp"
+        )))
     }
 
-    private func synchronizeClaudeKeychainAuthorization() {
-        guard let adapter = adapters.compactMap({ $0 as? ClaudeUsageAdapter }).first else { return }
-
-        let authorizedForRun = adapter.keychainAccessAuthorizedForRun
-        guard authorizedForRun != claudeKeychainAuthorizedForRun else { return }
-
-        claudeKeychainAuthorizedForRun = authorizedForRun
-        if authorizedForRun {
-            keychainAuthorizationMessage = nil
-        } else if claudeKeychainAccessEnabled {
-            keychainAuthorizationMessage = "Claude Keychain authorization is no longer valid. Choose Use Keychain to authorize this run again."
+    private func discoveryFailed(_ problem: UsageProblem) {
+        let knownIDs = Set(discovered.map(\.recordID))
+        for index in records.indices where knownIDs.contains(records[index].recordID) {
+            records[index].fail(with: problem, keepingReading: true)
+        }
+        // The Codex stand-in comes first, and must not wait forever for an account that was never listed.
+        if discovered.isEmpty || records.first?.state.isLoading == true {
+            rebuildRecords(codexPlaceholder: .unavailable(problem))
         }
     }
 
+    private func apply(_ state: ProviderState, from entry: Entry) {
+        guard !state.isLoading, let index = records.firstIndex(where: { $0.recordID == entry.recordID }) else { return }
+        // An adapter can learn its account while fetching, so read its labels again.
+        var record = entry.record(continuing: records[index])
+        if let problem = state.problem {
+            record.fail(with: problem, keepingReading: problem.kind == .temporary)
+        } else {
+            record.state = state
+            record.staleReason = nil
+        }
+        records[index] = record
+    }
+
+    func setRefreshSchedule(_ schedule: RefreshSchedule) {
+        settings.refreshSchedule = schedule
+        scheduleNextCheck()
+    }
+
+    /// Display asleep: stop checking.
+    func pause() {
+        isPaused = true
+        nextCheckTask?.cancel()
+    }
+
+    /// Awake: check now if a check is overdue.
+    func resume(now: Date = Date()) {
+        isPaused = false
+        scheduleNextCheck(now: now)
+    }
+
+    /// Network is back: check now if anything failed temporarily.
+    func retryAfterReconnect(now: Date = Date()) {
+        guard !isPaused, !isRefreshing, settings.refreshSchedule != .manual,
+              let lastCheckStarted, now.timeIntervalSince(lastCheckStarted) >= 10,
+              records.contains(where: { $0.staleReason != nil || $0.state.problem?.kind == .temporary }) else { return }
+        refresh()
+    }
+
+    /// nil when only the user starts checks.
+    static func nextCheck(lastChecked: Date, interval: TimeInterval?, records: [ProviderRecord]) -> Date? {
+        guard let interval else { return nil }
+        // Counted from the last check, so a reset that passed while the Mac slept makes one overdue.
+        let nextReset = records
+            .flatMap { $0.state.snapshot?.windows ?? [] }
+            .compactMap(\.resetDate)
+            .filter { $0 > lastChecked }
+            .min()
+        let regular = lastChecked.addingTimeInterval(interval)
+        let due = nextReset.map { min(regular, $0.addingTimeInterval(5)) } ?? regular
+        return max(due, lastChecked.addingTimeInterval(60))
+    }
+
+    /// Replaces the pending check; an overdue one starts right away. A running refresh calls this when it is done.
+    func scheduleNextCheck(now: Date = Date()) {
+        nextCheckTask?.cancel()
+        guard !isPaused, !isShutDown, !isRefreshing, let lastChecked,
+              let due = Self.nextCheck(
+                  lastChecked: lastChecked, interval: settings.refreshSchedule.interval, records: records
+              ) else { return }
+        let wait = max(0, due.timeIntervalSince(now))
+        nextCheckTask = Task { [weak self] in
+            // The tolerance lets macOS group wake-ups.
+            try? await Task.sleep(for: .seconds(wait), tolerance: .seconds(wait / 10))
+            guard !Task.isCancelled else { return }
+            self?.refresh()
+        }
+    }
+
+    func setCountsLocalUsage(_ enabled: Bool) {
+        settings.countsLocalUsage = enabled
+        if enabled {
+            scanLocalUsage()
+            return
+        }
+        localUsageTask?.cancel()
+        localUsageTask = nil
+        localUsage = nil
+        if let localUsageIndex {
+            localUsageErasure = Task { await localUsageIndex.erase() }
+        }
+    }
+
+    private func scanLocalUsage() {
+        guard settings.countsLocalUsage, !isShutDown, localUsageTask == nil, let localUsageIndex else { return }
+        let erasure = localUsageErasure
+        localUsageTask = Task { [weak self] in
+            // Erasing stops a running scan, so one that was just asked for has to go first.
+            await erasure?.value
+            let report = await localUsageIndex.report()
+            guard !Task.isCancelled, let self else { return }
+            self.localUsage = report
+            self.localUsageTask = nil
+        }
+    }
+
+    func setAlertsEnabled(_ enabled: Bool) async {
+        guard !isShutDown else { return }
+        guard enabled else {
+            cancelAlerts()
+            settings.alertsEnabled = false
+            alertMessage = nil
+            return
+        }
+
+        guard !isRequestingAlertPermission else { return }
+        alertPermissionGeneration &+= 1
+        let generation = alertPermissionGeneration
+        isRequestingAlertPermission = true
+        alertMessage = nil
+        let granted = await alertDelivery.requestAuthorization()
+        // Switched off, or shut down, while macOS was asking.
+        guard generation == alertPermissionGeneration else { return }
+
+        isRequestingAlertPermission = false
+        settings.alertsEnabled = granted
+        if granted {
+            deliverAlerts()
+        } else {
+            alertMessage = "Notifications are turned off for SideBarAI. Allow them in System Settings."
+        }
+    }
+
+    private func cancelAlerts() {
+        alertPermissionGeneration &+= 1
+        alertPermissionTask?.cancel()
+        isRequestingAlertPermission = false
+        alertDeliveryGeneration &+= 1
+        alertDeliveryTask?.cancel()
+        alertEvaluator.cancelPendingDeliveries()
+    }
+
+    private func deliverAlerts() {
+        guard settings.alertsEnabled else { return }
+        let alerts = alertEvaluator.alerts(for: records, rules: settings.alertRules)
+        guard !alerts.isEmpty else { return }
+        let generation = alertDeliveryGeneration
+        alertDeliveryTask = Task { [weak self] in
+            for alert in alerts {
+                guard let self, self.alertDeliveryGeneration == generation else { return }
+                let delivered = await self.alertDelivery.deliver(alert)
+                guard self.alertDeliveryGeneration == generation else { return }
+                if delivered {
+                    self.alertEvaluator.recordDeliverySuccess(alert)
+                } else {
+                    self.alertEvaluator.recordDeliveryFailure(alert)
+                }
+            }
+        }
+    }
+
+    private var claudeAdapters: [ClaudeUsageAdapter] {
+        fixed.compactMap { $0.adapter as? ClaudeUsageAdapter }
+    }
+
+    func authorizeClaudeKeychain() {
+        let adapters = claudeAdapters
+        guard !adapters.isEmpty else { return }
+
+        // Each Claude login is its own Keychain item, so each may prompt once.
+        let failed = adapters.filter { !$0.authorizeKeychainAccess() }
+        claudeKeychainAuthorized = failed.isEmpty
+        if failed.isEmpty {
+            claudeKeychainMessage = "SideBarAI can now read your Claude login."
+        } else {
+            let failure = failed.first?.keychainAuthorizationFailure
+                ?? "Keychain access was not allowed. Try again and choose Allow."
+            claudeKeychainMessage = adapters.count > 1
+                ? "\(failed.map { $0.accountLabel ?? "default" }.joined(separator: ", ")): \(failure)"
+                : failure
+        }
+        if failed.count < adapters.count {
+            claudeKeychainEnabled = true
+            refresh()
+        }
+    }
+
+    func disableClaudeKeychain() {
+        claudeAdapters.forEach { $0.disableKeychainAccess() }
+        claudeKeychainEnabled = false
+        claudeKeychainAuthorized = false
+        claudeKeychainMessage = "SideBarAI no longer reads your Claude login from Keychain."
+        refresh()
+    }
+
+    private func synchronizeClaudeKeychain() {
+        let adapters = claudeAdapters
+        let authorized = !adapters.isEmpty && adapters.allSatisfy(\.keychainAccessAuthorizedForRun)
+        guard authorized != claudeKeychainAuthorized else { return }
+
+        claudeKeychainAuthorized = authorized
+        if authorized {
+            claudeKeychainMessage = nil
+        } else if claudeKeychainEnabled {
+            claudeKeychainMessage = "SideBarAI can no longer read your Claude login. Choose Use Keychain to allow it again."
+        }
+    }
+
+    /// Stops all work. Before quitting, also wait for `saveLocalUsage()`.
     func shutdown() {
-        guard !isShuttingDown else { return }
-        isShuttingDown = true
+        guard !isShutDown else { return }
+        isShutDown = true
         refreshGeneration &+= 1
         refreshTask?.cancel()
-        refreshTask = nil
-        automaticRefreshTask?.cancel()
-        automaticRefreshTask = nil
-        quotaAlertAuthorizationGeneration &+= 1
-        quotaAlertAuthorizationTask?.cancel()
-        quotaAlertAuthorizationTask = nil
-        quotaAlertDeliveryGeneration &+= 1
-        quotaAlertDeliveryTask?.cancel()
-        quotaAlertDeliveryTask = nil
-        quotaAlertEvaluator.cancelPendingDeliveries()
-        isQuotaAlertAuthorizationPending = false
         isRefreshing = false
+        nextCheckTask?.cancel()
+        localUsageTask?.cancel()
+        cancelAlerts()
     }
 
-    private func startAutomaticRefresh(every interval: Duration) {
-        guard interval > .zero, !isShuttingDown else { return }
-        automaticRefreshTask?.cancel()
-        automaticRefreshTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: interval)
-                } catch {
-                    return
-                }
-
-                guard let self, !Task.isCancelled, !self.isShuttingDown else {
-                    return
-                }
-
-                if !self.isRefreshing {
-                    self.refresh()
-                }
-            }
-        }
+    func saveLocalUsage() async {
+        await localUsageErasure?.value
+        guard settings.countsLocalUsage else { return }
+        await localUsageIndex?.save()
     }
 
-    private static func loadProviders(
-        from defaults: UserDefaults,
-        key: String
-    ) -> Set<Provider> {
-        var rawValues = defaults.stringArray(forKey: key) ?? []
-        if rawValues.contains("gemini") {
-            rawValues = Array(Set(rawValues.map { $0 == "gemini" ? "antigravity" : $0 })).sorted()
-            defaults.set(rawValues, forKey: key)
-        }
-        return Set(rawValues.compactMap { Provider(rawValue: $0) })
-    }
-
-    private static func loadRefreshSchedule(from defaults: UserDefaults) -> RefreshSchedule {
-        guard let rawValue = defaults.string(forKey: refreshScheduleDefaultsKey),
-              let schedule = RefreshSchedule(rawValue: rawValue) else {
-            return .fiveMinutes
-        }
-        return schedule
-    }
-
-    private static func loadSidebarStartupMode(
-        from defaults: UserDefaults
-    ) -> SidebarStartupMode {
-        guard let rawValue = defaults.string(forKey: sidebarStartupModeDefaultsKey),
-              let mode = SidebarStartupMode(rawValue: rawValue) else {
-            return .remember
-        }
-        return mode
-    }
-
-    private static func loadSidebarEdge(from defaults: UserDefaults) -> SidebarEdge {
-        guard let rawValue = defaults.string(forKey: sidebarEdgeDefaultsKey),
-              let edge = SidebarEdge(rawValue: rawValue) else {
-            return .right
-        }
-        return edge
-    }
-
-    private static func loadBool(
-        from defaults: UserDefaults,
-        key: String,
-        defaultValue: Bool
-    ) -> Bool {
-        guard defaults.object(forKey: key) != nil else { return defaultValue }
-        return defaults.bool(forKey: key)
-    }
-
-    private static func uniqueRecordIDs(
-        for adapters: [any UsageProviderAdapter]
-    ) -> [String] {
-        var usedIDs: Set<String> = []
-        var nextSuffixByBase: [String: Int] = [:]
-
+    /// Gives every adapter its own record ID, adding "#2" and so on to repeated ones.
+    private static func entries(
+        for adapters: [any UsageProviderAdapter],
+        avoiding reservedIDs: Set<String> = []
+    ) -> [Entry] {
+        var usedIDs = reservedIDs
         return adapters.map { adapter in
             let base = adapter.recordID.isEmpty ? adapter.provider.rawValue : adapter.recordID
-            if usedIDs.insert(base).inserted {
-                nextSuffixByBase[base] = 2
-                return base
-            }
-
-            var suffix = nextSuffixByBase[base, default: 2]
-            var candidate = "\(base)#\(suffix)"
-            while usedIDs.contains(candidate) {
+            var recordID = base
+            var suffix = 2
+            while !usedIDs.insert(recordID).inserted {
+                recordID = "\(base)#\(suffix)"
                 suffix += 1
-                candidate = "\(base)#\(suffix)"
             }
-            nextSuffixByBase[base] = suffix + 1
-            usedIDs.insert(candidate)
-            return candidate
+            return Entry(adapter: adapter, recordID: recordID)
         }
     }
 
-    private static func makeRecord(
-        from adapter: any UsageProviderAdapter,
-        recordID: String,
-        enabled: Bool
-    ) -> ProviderRecord {
-        ProviderRecord(
-            recordID: recordID,
-            provider: adapter.provider,
-            accountLabel: adapter.accountLabel,
-            planLabel: adapter.planLabel,
-            isActive: adapter.isActive,
-            isEnabled: enabled,
-            hasUsableCredentials: enabled && adapter.hasUsableCredentials,
-            state: enabled ? .loading : .unavailable(message: "Disabled in Settings.")
-        )
-    }
-
-    private func deliverQuotaAlertsIfNeeded() {
-        guard quotaAlertsEnabled, !isShuttingDown else { return }
-        let alerts = quotaAlertEvaluator.alerts(for: records)
-        guard !alerts.isEmpty else { return }
-        let delivery = quotaAlertDelivery
-        let generation = quotaAlertDeliveryGeneration
-
-        quotaAlertDeliveryTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            for alert in alerts {
-                guard !Task.isCancelled,
-                      !self.isShuttingDown,
-                      self.quotaAlertsEnabled,
-                      self.quotaAlertDeliveryGeneration == generation else {
-                    return
-                }
-
-                let delivered = await delivery.deliver(alert)
-                guard !Task.isCancelled,
-                      !self.isShuttingDown,
-                      self.quotaAlertsEnabled,
-                      self.quotaAlertDeliveryGeneration == generation else {
-                    return
-                }
-
-                if delivered {
-                    self.quotaAlertEvaluator.recordDeliverySuccess(alert)
-                } else {
-                    self.quotaAlertEvaluator.recordDeliveryFailure(alert)
-                }
-            }
-        }
-    }
-
-    private struct AdapterEntry: Sendable {
+    private struct Entry: Sendable {
         let adapter: any UsageProviderAdapter
         let recordID: String
+
+        func check() async -> CheckResult {
+            .fetched(self, await adapter.fetch())
+        }
+
+        func record(continuing previous: ProviderRecord?) -> ProviderRecord {
+            ProviderRecord(
+                recordID: recordID,
+                provider: adapter.provider,
+                accountLabel: adapter.accountLabel,
+                planLabel: adapter.planLabel,
+                localOwners: adapter.localOwners,
+                state: previous?.state ?? .loading,
+                staleReason: previous?.staleReason
+            )
+        }
     }
 
-    private struct AdapterResult: Sendable {
-        let recordID: String
-        let state: ProviderState
-    }
-
-    private enum RefreshResult: Sendable {
+    private enum CheckResult: Sendable {
+        case fetched(Entry, ProviderState)
         case discovered([any UsageProviderAdapter])
-        case discoveryFailed(String)
-        case fetched(AdapterResult)
-        case discarded
+        case discoveryFailed(UsageProblem)
+        case discoveryCancelled
+
+        init(discovering discover: @Sendable () async throws -> [any UsageProviderAdapter]) async {
+            do {
+                self = .discovered(try await discover())
+            } catch is CancellationError {
+                self = .discoveryCancelled
+            } catch {
+                self = .discoveryFailed(ProviderFailure.omp(error))
+            }
+        }
+    }
+}
+
+private extension ProviderRecord {
+    /// A kept reading is marked stale, and goes once every window in it has reset.
+    mutating func fail(with problem: UsageProblem, keepingReading: Bool, now: Date = Date()) {
+        if keepingReading, let snapshot = state.snapshot,
+           snapshot.windows.contains(where: { $0.resetDate.map { $0 > now } ?? true }) {
+            staleReason = problem
+        } else {
+            state = .unavailable(problem)
+            staleReason = nil
+        }
     }
 }

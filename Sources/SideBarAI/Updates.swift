@@ -25,7 +25,8 @@ final class AppUpdates: NSObject, SPUUpdaterDelegate {
 
     // The menu disables auto-enabling, so MenuBarController applies this when the menu opens.
     var canCheckForUpdates: Bool { controller?.updater.canCheckForUpdates == true }
-    @objc private func checkForUpdates(_ sender: Any?) { controller?.checkForUpdates(sender) }
+    func checkForUpdates() { controller?.checkForUpdates(nil) }
+    @objc private func checkForUpdates(_ sender: Any?) { checkForUpdates() }
     func updaterShouldPromptForPermissionToCheck(forUpdates updater: SPUUpdater) -> Bool { false }
 
     static func requireManualCheck(_ check: SPUUpdateCheck) throws {

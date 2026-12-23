@@ -14,6 +14,7 @@ struct CodexRegressionTests {
         ]))
         let accounts = try await source.accounts()
         #expect(accounts.count == 4)
+        #expect(accounts.allSatisfy { !$0.localOwners.contains("chatgpt:shared") })
         #expect(Set(accounts.map(\.recordID)).count == 4)
         #expect(Set(accounts.map(\.label)).count == 4)
         for account in accounts {

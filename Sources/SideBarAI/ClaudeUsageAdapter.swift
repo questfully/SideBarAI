@@ -36,6 +36,8 @@ private final class ClaudeLoginCache: @unchecked Sendable {
     private var authorizationFailure: String?
     private var login: ClaudeLogin?
     private var loginStamp: FileStamp?
+    /// Kept while signed out, because switching accounts passes through "no login".
+    private var lastAccount: [String?]?
     private var ompOwners: Set<String> = []
     private var blockedUntil: Date?
 
@@ -46,6 +48,15 @@ private final class ClaudeLoginCache: @unchecked Sendable {
     func storeLogin(_ newLogin: ClaudeLogin?, stamp: FileStamp?) {
         lock.withLock {
             if login != newLogin { ompOwners = [] }
+            if let newLogin {
+                let account = [newLogin.accountID, newLogin.organizationID]
+                if let lastAccount, lastAccount != account {
+                    state = .notRead
+                    rejectedAccessToken = nil
+                    blockedUntil = nil
+                }
+                lastAccount = account
+            }
             login = newLogin
             loginStamp = stamp
         }
@@ -89,8 +100,14 @@ private final class ClaudeLoginCache: @unchecked Sendable {
         lock.withLock { rejectedAccessToken == accessToken }
     }
 
-    func store(_ data: Data) {
-        lock.withLock { state = .data(data) }
+    /// Refuses a login read for an account that is no longer signed in.
+    @discardableResult
+    func store(_ data: Data, for owner: ClaudeLogin?, ifAllowed: () -> Bool = { true }) -> Bool {
+        lock.withLock {
+            guard login == owner, ifAllowed() else { return false }
+            state = .data(data)
+            return true
+        }
     }
 
     func storeUnavailable() {
@@ -104,6 +121,7 @@ private final class ClaudeLoginCache: @unchecked Sendable {
 
 struct ClaudeUsageAdapter: UsageProviderAdapter {
     private static let keychainAccessDefaultsKey = "SideBarAI.claudeKeychainAccessEnabled"
+    private static let refusedKey = "SideBarAI.claudeKeychainRefused"
     private static let ompReadingLifetime: TimeInterval = 15 * 60
     private static let rateLimitWait: ClosedRange<TimeInterval> = 120...3_600
 
@@ -160,7 +178,10 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
 
     private var credentialsPath: String { "~/\(configDirectory)/.credentials.json" }
     private var signInCommand: String {
-        isDefaultAccount ? "claude" : "CLAUDE_CONFIG_DIR=~/\(configDirectory) claude"
+        guard !isDefaultAccount else { return "claude" }
+        let safe = configDirectory.allSatisfy { $0.isLetter || $0.isNumber || "._-".contains($0) }
+        let name = safe ? configDirectory : "'" + configDirectory.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return "CLAUDE_CONFIG_DIR=~/\(name) claude"
     }
 
     private var loginPath: String { isDefaultAccount ? ".claude.json" : "\(configDirectory)/.claude.json" }
@@ -230,26 +251,16 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
             guard name.hasPrefix(".claude-"),
                   FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDirectory),
                   isDirectory.boolValue else { return false }
+            // A search, because this runs at launch and Claude Code's settings can be several megabytes of JSON.
             return FileManager.default.fileExists(atPath: dir.appendingPathComponent(".credentials.json").path)
-                || keychainItemExists(service: keychainService(configDirectory: name, homeDirectoryURL: homeDirectoryURL))
+                || (try? Data(contentsOf: dir.appendingPathComponent(".claude.json")))?
+                    .range(of: Data("\"accountUuid\"".utf8)) != nil
         }
         return [defaultConfigDirectory] + extras.sorted()
     }
 
-    private static func keychainItemExists(service: String) -> Bool {
-        // Attribute-only lookup: never reads the secret, so never prompts.
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        let query: [CFString: Any] = [
-            kSecClass: kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecReturnAttributes: true,
-            kSecMatchLimit: kSecMatchLimitOne,
-            kSecUseAuthenticationContext: context
-        ]
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        return status == errSecSuccess || status == errSecInteractionNotAllowed
+    private var refusedDirectories: [String] {
+        defaults.value.stringArray(forKey: Self.refusedKey) ?? []
     }
 
     var keychainAccessEnabled: Bool {
@@ -380,6 +391,7 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
             readableFileWithoutOAuth = true
         }
 
+        guard !refusedDirectories.contains(configDirectory) else { return .failure(.keychainAuthorizationRequired) }
         if !keychainAccessEnabled {
             return .failure(readableFileWithoutOAuth
                 ? .accessTokenMissing
@@ -395,9 +407,12 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
 
         // Claude Code rotates the token in Keychain; pick it up silently (never prompts).
         // An expired login is returned too, so fetch() says "expired" rather than asking for Keychain access.
+        let owner = cache.currentLogin()
         if let data = keychainData(allowInteraction: false),
            case let .success(oauth) = decodeKeychainCredentials(data) {
-            cache.store(data)
+            guard cache.store(data, for: owner, ifAllowed: {
+                keychainAccessEnabled && !refusedDirectories.contains(configDirectory)
+            }) else { return .failure(.keychainAuthorizationRequired) }
             return .success(oauth)
         }
 
@@ -432,6 +447,10 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
         } catch {
             if allowInteraction {
                 let code = (error as NSError).code
+                if (code == Int(errSecUserCanceled) || code == Int(errSecAuthFailed)),
+                   !refusedDirectories.contains(configDirectory) {
+                    defaults.value.set(refusedDirectories + [configDirectory], forKey: Self.refusedKey)
+                }
                 let detail = SecCopyErrorMessageString(OSStatus(clamping: code), nil) as String? ?? "Unknown Security error"
                 cache.setFailureMessage("macOS Keychain error \(code): \(detail)")
             }
@@ -484,6 +503,9 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
     private static let securityCLITimeout: TimeInterval = 5
 
     private static func readKeychainDataViaSecurityCLI(service: String) -> Data? {
+        var status: SecKeychainStatus = 0
+        guard SecKeychainGetStatus(nil, &status) == errSecSuccess,
+              status & SecKeychainStatus(kSecUnlockStateStatus) != 0 else { return nil }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         process.arguments = ["find-generic-password", "-s", service, "-w"]
@@ -504,6 +526,8 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
 
     @MainActor
     internal func authorizeKeychainAccess() -> Bool {
+        // Seen here, a changed login is no news to the next check, which would drop what is read now.
+        let owner = login()
         cache.clear()
         cache.setFailureMessage(nil)
         guard let data = keychainData(allowInteraction: true) else {
@@ -526,14 +550,15 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
             return false
         }
 
-        cache.store(data)
+        defaults.value.set(refusedDirectories.filter { $0 != configDirectory }, forKey: Self.refusedKey)
         defaults.value.set(true, forKey: Self.keychainAccessDefaultsKey)
+        cache.store(data, for: owner)
         return true
     }
 
     internal func disableKeychainAccess() {
-        cache.clear()
         defaults.value.set(false, forKey: Self.keychainAccessDefaultsKey)
+        cache.clear()
     }
 
     private func nonEmpty(_ value: String?) -> String? {

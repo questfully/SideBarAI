@@ -73,6 +73,154 @@ struct ClaudeAdapterTests {
         #expect(recorder.values.allSatisfy { !$0 })
     }
 
+    @Test(arguments: [
+        [#"{"oauthAccount":{"accountUuid":"another","organizationUuid":"org"}}"#],
+        [#"{"oauthAccount":{"accountUuid":"one","organizationUuid":"another"}}"#],
+        ["{}", #"{"oauthAccount":{"accountUuid":"another","organizationUuid":"org"}}"#]
+    ])
+    func switchingLoginReadsTheNewKeychainItem(logins: [String]) async throws {
+        let home = try makeClaudeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (settings, suite) = try makeSettings(seed: [Self.keychainKey: true])
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let recorder = KeychainReaderRecorder(data: Self.keychainLogin)
+        let adapter = keychainAdapter(home: home, defaults: settings.defaults, recorder: recorder)
+        let file = home.appendingPathComponent(".claude.json")
+        try write(#"{"oauthAccount":{"accountUuid":"one","organizationUuid":"org"}}"#, to: file)
+        #expect(await adapter.fetch().snapshot != nil)
+        for login in logins {
+            try write(login, to: file)
+            #expect(await adapter.fetch().snapshot != nil)
+        }
+        #expect(recorder.values == [false, false])
+    }
+
+    @Test
+    func aKeychainReadForTheAccountBeforeIsDropped() async throws {
+        let home = try makeClaudeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (settings, suite) = try makeSettings(seed: [Self.keychainKey: true])
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let file = home.appendingPathComponent(".claude.json")
+        try write(#"{"oauthAccount":{"accountUuid":"one"}}"#, to: file)
+        let data = Self.keychainLogin
+        let running = OSAllocatedUnfairLock<ClaudeUsageAdapter?>(initialState: nil)
+        let adapter = ClaudeUsageAdapter(
+            http: UsageHTTPClient(session: fixtureSession([Self.usagePath: Self.usage])),
+            credentials: LocalCredentialReader(homeDirectoryURL: home),
+            defaults: settings.defaults,
+            keychainReader: { _ in
+                // Another account signs in, and a newer check notices, while this one still reads.
+                try write(#"{"oauthAccount":{"accountUuid":"another"}}"#, to: file)
+                _ = running.withLock { $0 }?.login()
+                return data
+            }
+        )
+        running.withLock { $0 = adapter }
+        #expect(await adapter.fetch().snapshot == nil)
+        #expect(!adapter.keychainAccessAuthorizedForRun)
+        #expect(await adapter.fetch().snapshot != nil)
+    }
+
+    @Test
+    func authorizingRightAfterAnAccountSwitchKeepsWhatWasRead() async throws {
+        let home = try makeClaudeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (settings, suite) = try makeSettings()
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let file = home.appendingPathComponent(".claude.json")
+        try write(#"{"oauthAccount":{"accountUuid":"one"}}"#, to: file)
+        let data = Self.keychainLogin
+        let adapter = ClaudeUsageAdapter(
+            http: UsageHTTPClient(session: fixtureSession([Self.usagePath: Self.usage])),
+            credentials: LocalCredentialReader(homeDirectoryURL: home),
+            defaults: settings.defaults,
+            // Allowed once, not always.
+            keychainReader: { allowInteraction in allowInteraction ? data : nil }
+        )
+        #expect(await adapter.fetch().problem?.kind == .keychain)
+        try write(#"{"oauthAccount":{"accountUuid":"another"}}"#, to: file)
+        #expect(adapter.authorizeKeychainAccess())
+        #expect(await adapter.fetch().snapshot != nil)
+    }
+
+    @Test
+    func disablingDuringReadDiscardsTheResult() async throws {
+        let home = try makeClaudeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (settings, suite) = try makeSettings(seed: [Self.keychainKey: true])
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let key = Self.keychainKey
+        let data = Self.keychainLogin
+        let adapter = ClaudeUsageAdapter(
+            http: UsageHTTPClient(session: fixtureSession([Self.usagePath: Self.usage])),
+            credentials: LocalCredentialReader(homeDirectoryURL: home),
+            defaults: settings.defaults,
+            keychainReader: { _ in
+                UserDefaults(suiteName: suite)?.set(false, forKey: key)
+                return data
+            }
+        )
+        #expect(await adapter.fetch().problem?.kind == .keychain)
+        #expect(!adapter.keychainAccessAuthorizedForRun)
+    }
+
+    @Test(arguments: [-128, -25293])
+    func refusalPersistsUntilThatLoginIsAuthorized(code: Int) async throws {
+        let home = try makeClaudeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (settings, suite) = try makeSettings()
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let denied = ClaudeUsageAdapter(
+            credentials: LocalCredentialReader(homeDirectoryURL: home),
+            defaults: settings.defaults,
+            keychainReader: { _ in throw NSError(domain: NSOSStatusErrorDomain, code: code) }
+        )
+        #expect(!denied.authorizeKeychainAccess())
+        denied.disableKeychainAccess()
+        let data = Self.keychainLogin
+        let other = ClaudeUsageAdapter(
+            credentials: LocalCredentialReader(homeDirectoryURL: home),
+            defaults: settings.defaults,
+            configDirectory: ".claude-other",
+            keychainReader: { _ in data }
+        )
+        #expect(other.authorizeKeychainAccess())
+        let recorder = KeychainReaderRecorder(data: data)
+        let adapter = keychainAdapter(home: home, defaults: settings.defaults, recorder: recorder)
+        #expect(await adapter.fetch().problem?.kind == .keychain)
+        #expect(recorder.values.isEmpty)
+        #expect(adapter.authorizeKeychainAccess())
+        let reopened = keychainAdapter(home: home, defaults: settings.defaults, recorder: recorder)
+        #expect(await reopened.fetch().snapshot != nil)
+        #expect(recorder.values == [true, false])
+    }
+
+    @Test
+    func discoveryRecognizesOnlySignedInSettingsFiles() throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        try write(#"{"oauthAccount":{"accountUuid":"one"}}"#, to: home.appendingPathComponent(".claude-work/.claude.json"))
+        try write(#"{"oauthAccount":{}}"#, to: home.appendingPathComponent(".claude-empty/.claude.json"))
+        #expect(ClaudeUsageAdapter.discoverConfigDirectories(homeDirectoryURL: home) == [".claude", ".claude-work"])
+    }
+
+    @Test
+    func signInQuotesShellCharactersInTheFolderName() async throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let (settings, suite) = try makeSettings()
+        defer { settings.defaults.removePersistentDomain(forName: suite) }
+        let name = ".claude-team's $(date)"
+        try write("{}", to: home.appendingPathComponent("\(name)/.credentials.json"))
+        let adapter = ClaudeUsageAdapter(
+            credentials: LocalCredentialReader(homeDirectoryURL: home),
+            defaults: settings.defaults,
+            configDirectory: name
+        )
+        #expect(await adapter.fetch().problem?.command == #"CLAUDE_CONFIG_DIR=~/'.claude-team'\''s $(date)' claude"#)
+    }
+
     @Test
     func deniedSilentClaudeKeychainReadRequiresExplicitAuthorization() async throws {
         let home = try makeClaudeHome()

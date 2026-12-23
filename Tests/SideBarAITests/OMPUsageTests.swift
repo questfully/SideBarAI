@@ -172,6 +172,16 @@ struct OMPUsageTests {
     }
 
     @Test
+    func zeroUseIsNotAPlaceholderWithoutAnExplicitZeroDuration() async throws {
+        let windows = try await windows(#"""
+        {"id":"extra","amount":{"used":0,"limit":50,"unit":"currency"}},
+        {"id":"placeholder","window":{"durationMs":0},"amount":{"used":0,"limit":100,"unit":"percent"}}
+        """#)
+        #expect(windows.map(\.id) == ["extra"])
+        #expect(windows.first?.percentUsed == 0)
+    }
+
+    @Test
     func countsStayRawOnlyWithALimit() async throws {
         let windows = try await windows(#"""
         {"id":"tokens","amount":{"used":500,"limit":2000,"unit":"tokens"}},

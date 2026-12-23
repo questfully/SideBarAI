@@ -42,6 +42,10 @@ struct ProcessUsageCommandRunner: UsageCommandRunning {
         self.preventsApplicationLaunches = preventsApplicationLaunches
     }
 
+    static func absoluteDirectories(in path: String) -> [String] {
+        path.split(separator: ":").compactMap { $0.hasPrefix("/") ? String($0) : nil }
+    }
+
     private static func resolveExecutable(named name: String) -> URL? {
         let fileManager = FileManager.default
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -66,7 +70,7 @@ struct ProcessUsageCommandRunner: UsageCommandRunning {
             "/sbin"
         ]
         if let path = ProcessInfo.processInfo.environment["PATH"] {
-            directories.append(contentsOf: path.split(separator: ":", omittingEmptySubsequences: false).map(String.init))
+            directories.append(contentsOf: absoluteDirectories(in: path))
         }
 
         var seenPaths = Set<String>()
@@ -234,8 +238,8 @@ private final class ProcessExecution: @unchecked Sendable {
         process.currentDirectoryURL = workingDirectoryURL
         var environment = ProcessInfo.processInfo.environment
         // A CLI installed with Bun is a script that needs `bun` from its own folder, which apps do not have in PATH.
-        environment["PATH"] = [executableURL.deletingLastPathComponent().path, environment["PATH"] ?? "/usr/bin:/bin"]
-            .joined(separator: ":")
+        let directories = ProcessUsageCommandRunner.absoluteDirectories(in: environment["PATH"] ?? "/usr/bin:/bin")
+        environment["PATH"] = ([executableURL.deletingLastPathComponent().path] + directories).joined(separator: ":")
         if let workingDirectoryURL {
             environment["PWD"] = workingDirectoryURL.path
             environment.removeValue(forKey: "OLDPWD")

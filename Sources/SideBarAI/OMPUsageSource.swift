@@ -141,6 +141,14 @@ private struct OMPUsageDocument: Sendable {
             add(login)
         }
 
+        var codexOwners: [String: [String]] = [:]
+        for login in logins.values where login.provider == .chatgpt {
+            if let id = login.identity.accountID { codexOwners[id, default: []].append(login.recordID) }
+        }
+        for (id, records) in codexOwners where records.count == 1 {
+            logins[records[0]]?.localOwners.insert("chatgpt:\(id)")
+        }
+
         self.reports = reports
         accounts = Dictionary(grouping: logins.values) { [$0.provider.rawValue, $0.baseLabel ?? ""] }
             .values
@@ -185,7 +193,6 @@ private struct OMPLogin {
             owners.insert("pin:\(pin)")
         }
         if let credentialID = metadata.credentialID { owners.insert("cred:\(ompID):\(credentialID)") }
-        if provider == .chatgpt, let accountID = identity.accountID { owners.insert("chatgpt:\(accountID)") }
 
         self.provider = provider
         self.identity = identity
@@ -399,7 +406,7 @@ private struct OMPUsageLimit: Decodable, Sendable {
         guard let reading = amount?.reading else { return nil }
         let periodSeconds = window?.durationMs.flatMap { $0.value > 0 ? $0.value / 1_000 : nil }
         let resetDate = UsageDateParser.epoch(window?.resetsAt?.value)
-        guard periodSeconds != nil || resetDate != nil || reading.used > 0 else { return nil }
+        if window?.durationMs?.value == 0, resetDate == nil, reading.used == 0 { return nil }
 
         return UsageWindow(
             id: id?.nonBlank ?? window?.id?.nonBlank ?? scope?.windowId?.nonBlank ?? label?.nonBlank ?? "usage",

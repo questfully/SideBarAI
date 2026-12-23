@@ -5,6 +5,12 @@ import Testing
 @Suite(.serialized)
 struct UsageCommandTests {
     @Test
+    func executableSearchIgnoresWorkingDirectoryEntries() {
+        let path = ":.:bin:../tools:/opt/bin::/usr/bin:"
+        #expect(ProcessUsageCommandRunner.absoluteDirectories(in: path) == ["/opt/bin", "/usr/bin"])
+    }
+
+    @Test
     func ompProcessTimeoutTerminatesAStuckCommand() async throws {
         let scriptURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("SideBarAI-stuck-\(UUID().uuidString).sh")

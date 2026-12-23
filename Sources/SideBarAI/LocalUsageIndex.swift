@@ -20,6 +20,7 @@ actor LocalUsageIndex {
 
     private let roots: [Root]
     private let cacheURL: URL?
+    private let maxLineBytes: Int
     private var files: [String: LocalUsageFile] = [:]
     private var hasLoadedCache = false
     private var hasUnsavedChanges = false
@@ -27,9 +28,10 @@ actor LocalUsageIndex {
     private var scan: Scan?
     private var scanCount = 0
 
-    init(roots: [Root], cacheURL: URL?) {
+    init(roots: [Root], cacheURL: URL?, maxLineBytes: Int = 128 << 20) {
         self.roots = roots
         self.cacheURL = cacheURL
+        self.maxLineBytes = maxLineBytes
     }
 
     static func live() -> LocalUsageIndex {
@@ -94,7 +96,10 @@ actor LocalUsageIndex {
         hasLoadedCache = true
         hasUnsavedChanges = false
         savedAt = nil
-        if let cacheURL { try? FileManager.default.removeItem(at: cacheURL) }
+        if let cacheURL {
+            try? FileManager.default.removeItem(at: cacheURL)
+            try? FileManager.default.removeItem(at: cacheURL.appendingPathExtension("tmp"))
+        }
     }
 
     /// Callers during a scan share it; it stops early only when all of them are cancelled.
@@ -131,7 +136,9 @@ actor LocalUsageIndex {
             hasLoadedCache = true
             files = cacheURL.flatMap(LocalUsageCache.files(at:)) ?? [:]
         }
-        let result = await LogScanner.scan(roots: roots, known: files, modifiedSince: cutoff)
+        let result = await LogScanner.scan(
+            roots: roots, known: files, modifiedSince: cutoff, maxLineBytes: maxLineBytes
+        )
         // An abandoned or erased scan must not bring its files back.
         guard scan?.id == id else { return }
         scan = nil
@@ -197,6 +204,45 @@ private struct LocalUsageFile: Sendable {
     var tailHash: Int64 = 0
     var parser: LocalUsageParser
     var buckets: [LocalUsageKey: LocalUsageSums] = [:]
+    /// The requests counted in `buckets`.
+    var requestIDs: ArraySlice<Int64> = []
+    /// Some of its requests are counted in another file.
+    var hasCopies = false
+
+    func isUnchanged(at current: LogFileStamp) -> Bool {
+        isSettled && stamp == current
+    }
+
+    /// Whether `path` only grew, so that reading can go on from `offset`.
+    func continues(in path: String, at current: LogFileStamp) -> Bool {
+        guard stamp.isSameFile(as: current), offset <= current.size,
+              !isSettled || current.size > stamp.size else { return false }
+        let descriptor = open(path, O_RDONLY | O_CLOEXEC)
+        guard descriptor >= 0 else { return true }
+        defer { close(descriptor) }
+        return LocalUsageFile.tailHash(descriptor, before: offset).map { $0 == tailHash } ?? true
+    }
+
+    /// Covers the last bytes before `offset`, enough to notice a rewritten file; nil when they cannot be read.
+    static func tailHash(_ descriptor: Int32, before offset: Int64) -> Int64? {
+        let length = Int(min(offset, 1_024))
+        return withUnsafeTemporaryAllocation(byteCount: length, alignment: 1) { bytes in
+            pread(descriptor, bytes.baseAddress, length, off_t(offset) - off_t(length)) == length ? fnv1a(bytes) : nil
+        }
+    }
+
+    mutating func add(_ entry: LocalUsageEntry, counted: inout Set<Int64>) {
+        if let id = entry.requestID {
+            // Claude Code repeats a response once per content block.
+            guard id != requestIDs.last else { return }
+            guard counted.insert(id).inserted else {
+                hasCopies = true
+                return
+            }
+            requestIDs.append(id)
+        }
+        buckets[entry.key, default: LocalUsageSums()] += entry.sums
+    }
 }
 
 /// Size and modification time alone miss same-size rewrites and replacements.
@@ -230,6 +276,10 @@ private struct LogFileStamp: Equatable, Sendable {
     var modifiedAt: Date {
         Date(timeIntervalSince1970: TimeInterval(modifiedSeconds) + TimeInterval(modifiedNanoseconds) / 1e9)
     }
+
+    func isSameFile(as other: LogFileStamp) -> Bool {
+        device == other.device && inode == other.inode
+    }
 }
 
 private enum LogScanner {
@@ -243,51 +293,75 @@ private enum LogScanner {
         let path: String
         let root: LocalUsageIndex.Root
         let stamp: LogFileStamp
-        let known: LocalUsageFile?
+        /// Set when the file only grew or did not change.
+        var known: LocalUsageFile?
 
-        var isUnchanged: Bool {
-            guard let known else { return false }
-            return known.isSettled && known.stamp == stamp
-        }
+        var isUnchanged: Bool { known?.isUnchanged(at: stamp) ?? false }
+        var unreadBytes: Int64 { stamp.size - (known?.offset ?? 0) }
+    }
 
-        var unreadBytes: Int64 {
-            guard let known, known.offset <= stamp.size else { return stamp.size }
-            return stamp.size - known.offset
-        }
+    struct Reading: Sendable {
+        /// Its place among the candidates.
+        let position: Int
+        let name: String
+        let path: String
+        let file: LocalUsageFile
+        /// Read but not counted yet: another file may have the same requests.
+        let entries: [LocalUsageEntry]
     }
 
     /// nil when cancelled.
     static func scan(
-        roots: [LocalUsageIndex.Root], known: [String: LocalUsageFile], modifiedSince cutoff: Date
+        roots: [LocalUsageIndex.Root], known: [String: LocalUsageFile], modifiedSince cutoff: Date, maxLineBytes: Int
     ) async -> Result? {
+        var found = candidates(in: roots, known: known, modifiedSince: cutoff)
+        guard !Task.isCancelled else { return nil }
+
+        // Starts from what is known, so a file that cannot be read now keeps its counts.
         var files: [String: LocalUsageFile] = [:]
-        var lanes: [[Candidate]] = [[], []]
-        var laneBytes: [Int64] = [0, 0]
-        for candidate in candidates(in: roots, known: known, modifiedSince: cutoff)
-            .sorted(by: { $0.unreadBytes > $1.unreadBytes }) {
-            if candidate.isUnchanged {
-                files[candidate.path] = candidate.known
-            } else {
-                let lane = laneBytes[0] <= laneBytes[1] ? 0 : 1
-                lanes[lane].append(candidate)
-                laneBytes[lane] += candidate.unreadBytes
+        for candidate in found { files[candidate.path] = candidate.known }
+        // When a file that counted requests is gone or rewritten, their copies in other files have to count instead.
+        if known.contains(where: { path, file in
+            files[path] == nil && !file.requestIDs.isEmpty && file.stamp.modifiedAt >= cutoff
+        }) {
+            for index in found.indices where found[index].known?.hasCopies == true {
+                files[found[index].path] = nil
+                found[index].known = nil
             }
         }
 
-        let read = await withTaskGroup(of: [String: LocalUsageFile].self) { group in
+        var lanes: [[Int]] = [[], []]
+        var laneBytes: [Int64] = [0, 0]
+        for index in found.indices.filter({ !found[$0].isUnchanged })
+            .sorted(by: { found[$0].unreadBytes > found[$1].unreadBytes }) {
+            let lane = laneBytes[0] <= laneBytes[1] ? 0 : 1
+            lanes[lane].append(index)
+            laneBytes[lane] += found[index].unreadBytes
+        }
+        guard lanes.contains(where: { !$0.isEmpty }) else {
+            return Result(files: files, hasChanges: files.count != known.count, bytesRead: 0)
+        }
+
+        let candidates = found
+        var readings = await withTaskGroup(of: [Reading].self) { group in
             for lane in lanes where !lane.isEmpty {
-                group.addTask(priority: .utility) { readFiles(lane) }
+                group.addTask(priority: .utility) { read(lane, of: candidates, maxLineBytes: maxLineBytes) }
             }
-            var merged: [String: LocalUsageFile] = [:]
-            for await batch in group { merged.merge(batch) { _, new in new } }
-            return merged
+            return await group.reduce(into: []) { $0 += $1 }
         }
         guard !Task.isCancelled else { return nil }
-        files.merge(read) { _, new in new }
-        return Result(
-            files: files, hasChanges: lanes.contains { !$0.isEmpty } || files.count != known.count,
-            bytesRead: laneBytes[0] + laneBytes[1]
-        )
+
+        var counted = Set<Int64>()
+        for file in files.values { counted.formUnion(file.requestIDs) }
+        // Session files are named by their start, so a session counts its requests before its forks do.
+        // Of two copied folders with the same names, the first one counts.
+        readings.sort { ($0.name, $0.position) < ($1.name, $1.position) }
+        for reading in readings {
+            var file = reading.file
+            for entry in reading.entries { file.add(entry, counted: &counted) }
+            files[reading.path] = file
+        }
+        return Result(files: files, hasChanges: true, bytesRead: laneBytes[0] + laneBytes[1])
     }
 
     private static func candidates(
@@ -313,8 +387,9 @@ private enum LogScanner {
                       let info = entry.fts_statp, let stamp = LogFileStamp(info.pointee),
                       stamp.modifiedAt >= cutoff else { continue }
                 let path = String(cString: name)
-                let file = known[path].flatMap {
-                    $0.parser.source == root.source && $0.parser.rootOwner == root.owner ? $0 : nil
+                let file = known[path].flatMap { file in
+                    file.parser.source == root.source && file.parser.rootOwner == root.owner
+                        && (file.isUnchanged(at: stamp) || file.continues(in: path, at: stamp)) ? file : nil
                 }
                 found.append(Candidate(path: path, root: root, stamp: stamp, known: file))
             }
@@ -322,66 +397,71 @@ private enum LogScanner {
         return found
     }
 
-    private static func readFiles(_ candidates: [Candidate]) -> [String: LocalUsageFile] {
-        let reader = LogFileReader()
-        var files: [String: LocalUsageFile] = [:]
-        for candidate in candidates {
-            guard !Task.isCancelled else { break }
-            files[candidate.path] = autoreleasepool { reader.file(for: candidate) }
+    private static func read(_ positions: [Int], of candidates: [Candidate], maxLineBytes: Int) -> [Reading] {
+        guard let reader = LogFileReader(maxLineBytes: maxLineBytes) else { return [] }
+        return positions.compactMap { position in
+            guard !Task.isCancelled else { return nil }
+            let candidate = candidates[position]
+            return autoreleasepool { reader.read(candidate) }.map { file, entries in
+                Reading(
+                    position: position, name: (candidate.path as NSString).lastPathComponent, path: candidate.path,
+                    file: file, entries: entries
+                )
+            }
         }
-        return files
     }
 }
 
 /// Reads instead of mapping: a mapped file crashes the app when its writer truncates it.
 private final class LogFileReader {
-    private static let tailLength: Int64 = 1_024
     private static let initialCapacity = 1 << 20
 
     private let decoder = JSONDecoder()
-    private var capacity = LogFileReader.initialCapacity
-    private var buffer = LogFileReader.map(LogFileReader.initialCapacity)
+    private let maxCapacity: Int
+    private var capacity: Int
+    private var buffer: UnsafeMutableRawPointer
+
+    init?(maxLineBytes: Int) {
+        maxCapacity = maxLineBytes + 1 // Include the newline.
+        capacity = min(Self.initialCapacity, maxCapacity)
+        guard let buffer = Self.map(capacity) else { return nil }
+        self.buffer = buffer
+    }
 
     deinit {
         munmap(buffer, capacity)
     }
 
     /// Mapped, not allocated: malloc keeps freed blocks of this size, over 100 MB after a full scan.
-    private static func map(_ byteCount: Int) -> UnsafeMutableRawPointer {
+    private static func map(_ byteCount: Int) -> UnsafeMutableRawPointer? {
         guard let memory = mmap(nil, byteCount, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0),
-              memory != MAP_FAILED else { fatalError("Out of memory") }
+              memory != MAP_FAILED else { return nil }
         return memory
     }
 
-    /// nil when the file cannot be read or the scan was cancelled.
-    func file(for candidate: LogScanner.Candidate) -> LocalUsageFile? {
+    /// nil when the file cannot be read or the scan was cancelled; the next scan tries again.
+    func read(_ candidate: LogScanner.Candidate) -> (file: LocalUsageFile, entries: [LocalUsageEntry])? {
         let descriptor = open(candidate.path, O_RDONLY | O_CLOEXEC)
         guard descriptor >= 0 else { return nil }
         defer { close(descriptor) }
-        guard let stamp = LogFileStamp(descriptor: descriptor) else { return nil }
+        // Another file may have taken its place a moment ago.
+        guard let stamp = LogFileStamp(descriptor: descriptor), stamp.isSameFile(as: candidate.stamp) else { return nil }
 
-        var file: LocalUsageFile
-        if let known = candidate.known,
-           known.stamp.device == stamp.device, known.stamp.inode == stamp.inode, known.offset <= stamp.size,
-           tailHash(descriptor, before: known.offset) == known.tailHash {
-            file = known
-            file.stamp = stamp
-        } else {
-            file = LocalUsageFile(
-                stamp: stamp, parser: LocalUsageParser(source: candidate.root.source, rootOwner: candidate.root.owner)
-            )
-        }
-
+        var file = candidate.known ?? LocalUsageFile(
+            stamp: stamp, parser: LocalUsageParser(source: candidate.root.source, rootOwner: candidate.root.owner)
+        )
+        var entries: [LocalUsageEntry] = []
         let end = readLines(descriptor, from: file.offset) { line in
-            if let entry = file.parser.parse(line, decoder: decoder) {
-                file.buckets[entry.key, default: LocalUsageSums()] += entry.sums
-            }
+            guard let entry = file.parser.parse(line, decoder: decoder) else { return }
+            if let id = entry.requestID, id == entries.last?.requestID { return }
+            entries.append(entry)
         }
-        guard let end, let hash = tailHash(descriptor, before: end) else { return nil }
+        guard let end, let hash = LocalUsageFile.tailHash(descriptor, before: end) else { return nil }
+        file.stamp = stamp
         file.offset = end
         file.tailHash = hash
         file.isSettled = LogFileStamp(descriptor: descriptor) == stamp
-        return file
+        return (file, entries)
     }
 
     /// Returns the offset after the last complete line; a line without a newline is still being written.
@@ -389,20 +469,31 @@ private final class LogFileReader {
         _ descriptor: Int32, from start: Int64, body: (UnsafeRawBufferPointer) -> Void
     ) -> Int64? {
         var lineOffset = start
+        var oversizedStart: Int64?
         var filled = 0
         while true {
             guard !Task.isCancelled else { return nil }
-            if filled == capacity { grow() }
+            if filled == maxCapacity {
+                if oversizedStart == nil { oversizedStart = lineOffset }
+                lineOffset += Int64(filled)
+                filled = 0
+            } else if filled == capacity, !grow() {
+                return nil
+            }
             let count = pread(descriptor, buffer + filled, capacity - filled, off_t(lineOffset + Int64(filled)))
             guard count >= 0 else { return nil }
-            guard count > 0 else { return lineOffset }
+            guard count > 0 else { return oversizedStart ?? lineOffset }
 
             var lineStart = 0
             var searchStart = filled
             filled += count
             while let newline = memchr(buffer + searchStart, 0x0A, filled - searchStart) {
                 let lineEnd = newline - buffer
-                body(UnsafeRawBufferPointer(start: buffer + lineStart, count: lineEnd - lineStart))
+                if oversizedStart == nil {
+                    body(UnsafeRawBufferPointer(start: buffer + lineStart, count: lineEnd - lineStart))
+                } else {
+                    oversizedStart = nil
+                }
                 lineStart = lineEnd + 1
                 searchStart = lineStart
             }
@@ -412,23 +503,14 @@ private final class LogFileReader {
         }
     }
 
-    private func grow() {
-        let larger = Self.map(capacity * 2)
+    private func grow() -> Bool {
+        let size = min(capacity * 2, maxCapacity)
+        guard let larger = Self.map(size) else { return false }
         larger.copyMemory(from: buffer, byteCount: capacity)
         munmap(buffer, capacity)
         buffer = larger
-        capacity *= 2
-    }
-
-    /// FNV-1a over the last bytes before `offset`; enough to notice a rewritten file.
-    private func tailHash(_ descriptor: Int32, before offset: Int64) -> Int64? {
-        let length = Int(min(offset, Self.tailLength))
-        guard pread(descriptor, buffer, length, off_t(offset) - off_t(length)) == length else { return nil }
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in UnsafeRawBufferPointer(start: buffer, count: length) {
-            hash = (hash ^ UInt64(byte)) &* 0x0000_0100_0000_01b3
-        }
-        return Int64(bitPattern: hash)
+        capacity = size
+        return true
     }
 }
 
@@ -446,6 +528,8 @@ private struct LocalUsageCache: Codable {
         let offset: Int64
         let tailHash: Int64
         let bucketCount: Int64
+        let requestIDCount: Int64
+        let hasCopies: Int64
     }
 
     private struct BucketRecord {
@@ -457,7 +541,7 @@ private struct LocalUsageCache: Codable {
         let priceClass: Int32
     }
 
-    private static let currentVersion = 2
+    private static let currentVersion = 4
 
     private let version: Int
     private let strings: [String]
@@ -465,6 +549,7 @@ private struct LocalUsageCache: Codable {
     private let fileRecords: Data
     private let bucketRecords: Data
     private let bucketSums: Data
+    private let requestIDs: Data
 
     init(_ indexed: [String: LocalUsageFile]) {
         var strings: [String] = []
@@ -481,12 +566,15 @@ private struct LocalUsageCache: Codable {
         var fileRecords: [FileRecord] = []
         var bucketRecords: [BucketRecord] = []
         var bucketSums: [LocalUsageSums] = []
+        var requestIDs: [Int64] = []
         for (path, file) in indexed {
             files.append(File(path: path, parser: file.parser))
             fileRecords.append(FileRecord(
                 stamp: file.stamp, isSettled: file.isSettled ? 1 : 0, offset: file.offset,
-                tailHash: file.tailHash, bucketCount: Int64(file.buckets.count)
+                tailHash: file.tailHash, bucketCount: Int64(file.buckets.count),
+                requestIDCount: Int64(file.requestIDs.count), hasCopies: file.hasCopies ? 1 : 0
             ))
+            requestIDs.append(contentsOf: file.requestIDs)
             for (key, sums) in file.buckets {
                 bucketRecords.append(BucketRecord(
                     quarterHour: Int32(key.quarterHour), owner: key.owner.map { position(of: $0) } ?? -1,
@@ -502,6 +590,7 @@ private struct LocalUsageCache: Codable {
         self.fileRecords = Self.pack(fileRecords)
         self.bucketRecords = Self.pack(bucketRecords)
         self.bucketSums = Self.pack(bucketSums)
+        self.requestIDs = Self.pack(requestIDs)
     }
 
     static func files(at url: URL) -> [String: LocalUsageFile]? {
@@ -534,38 +623,51 @@ private struct LocalUsageCache: Codable {
               let fileRecords = Self.unpack(self.fileRecords, as: FileRecord.self), fileRecords.count == files.count,
               let bucketRecords = Self.unpack(self.bucketRecords, as: BucketRecord.self),
               let bucketSums = Self.unpack(self.bucketSums, as: LocalUsageSums.self),
+              let requestIDs = Self.unpack(self.requestIDs, as: Int64.self),
               bucketRecords.count == bucketSums.count else { return nil }
         func string(_ position: Int32) -> String? {
             strings.indices.contains(Int(position)) ? strings[Int(position)] : nil
         }
 
+        func valid(_ value: Double) -> Bool { value.isFinite && value >= 0 }
+
         var result: [String: LocalUsageFile] = [:]
         var next = 0
+        var nextID = 0
         for (file, record) in zip(files, fileRecords) {
-            guard record.offset >= 0, record.bucketCount >= 0,
-                  record.bucketCount <= Int64(bucketRecords.count - next) else { return nil }
+            guard record.offset >= 0, record.stamp.size >= 0, file.parser.lastSessionTotal.map(valid) ?? true,
+                  record.bucketCount >= 0, record.bucketCount <= Int64(bucketRecords.count - next),
+                  record.requestIDCount >= 0, record.requestIDCount <= Int64(requestIDs.count - nextID) else { return nil }
             let end = next + Int(record.bucketCount)
+            let endID = nextID + Int(record.requestIDCount)
             var buckets: [LocalUsageKey: LocalUsageSums] = [:]
             buckets.reserveCapacity(end - next)
             for index in next..<end {
                 let bucket = bucketRecords[index]
+                let sums = bucketSums[index]
                 let owner = string(bucket.owner)
                 guard owner != nil || bucket.owner == -1,
                       let providerID = string(bucket.providerID), let model = string(bucket.model),
                       let project = string(bucket.project),
-                      Int(exactly: bucketSums[index].requests) != nil else { return nil }
+                      let requests = Int(exactly: sums.requests), (0...1_000_000_000).contains(requests),
+                      valid(sums.tokens), valid(sums.input), valid(sums.output), valid(sums.cacheRead),
+                      valid(sums.fiveMinuteCacheWrite), valid(sums.oneHourCacheWrite), valid(sums.recordedCost)
+                else { return nil }
                 let key = LocalUsageKey(
                     quarterHour: Int(bucket.quarterHour), owner: owner, providerID: providerID, model: model,
                     project: project, priceClass: PriceClass(rawValue: UInt8(truncatingIfNeeded: bucket.priceClass))
                 )
-                buckets[key] = bucketSums[index]
+                buckets[key] = sums
             }
             next = end
             result[file.path] = LocalUsageFile(
                 stamp: record.stamp, isSettled: record.isSettled == 1, offset: record.offset,
-                tailHash: record.tailHash, parser: file.parser, buckets: buckets
+                tailHash: record.tailHash, parser: file.parser, buckets: buckets,
+                requestIDs: requestIDs[nextID..<endID], hasCopies: record.hasCopies == 1
             )
+            nextID = endID
         }
+        guard next == bucketRecords.count, nextID == requestIDs.count else { return nil }
         return result
     }
 

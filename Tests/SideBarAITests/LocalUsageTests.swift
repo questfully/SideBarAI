@@ -156,6 +156,128 @@ struct LocalUsageTests {
     }
 
     @Test
+    func forkedAndResumedRequestsCountOnceAcrossScansAndRestarts() async throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let cache = home.appendingPathComponent("local-usage.plist")
+        let message = #"{"type":"message","id":"a","timestamp":"2023-11-14T22:00:00Z","message":{"role":"assistant","provider":"local","model":"m","responseId":"same","usage":{"totalTokens":2}}}"#
+        let claude = claudeMessage(id: "m", at: now)
+        let sessions: [LocalUsageSource: String] = [
+            .omp: lines(
+                request("b", 1),
+                // Another request, although the server repeated its response ID.
+                message, message.replacingOccurrences(of: "22:00", with: "22:01")
+            ),
+            .claudeCode: lines(claude, claude.replacingOccurrences(of: "req_m", with: "req_other")),
+            .codex: lines(codexLine("token_usage_record", #"{"response_id":"shared","usage":{"total_tokens":7}}"#, at: now))
+        ]
+        let roots = sessions.keys.map {
+            LocalUsageIndex.Root(source: $0, directory: home.appendingPathComponent($0.rawValue), owner: nil)
+        }
+        func copySessions(_ name: String) throws {
+            for root in roots {
+                try write(try #require(sessions[root.source]), to: root.directory.appendingPathComponent("\(name).jsonl"))
+            }
+        }
+
+        try copySessions("original")
+        try copySessions("fork")
+        let index = LocalUsageIndex(roots: roots, cacheURL: cache)
+        let first = await index.report(now: now, calendar: utc)
+        #expect(first.totals(by: \.source).mapValues(\.requests) == [.omp: 3, .claudeCode: 2, .codex: 1])
+        #expect(first.totals().tokens == 5 + 2 * 1_110 + 7)
+
+        try copySessions("resumed")
+        #expect(await index.report(now: now, calendar: utc) == first)
+        await index.save()
+        try copySessions("later")
+        let restarted = LocalUsageIndex(roots: roots, cacheURL: cache)
+        #expect(await restarted.report(now: now, calendar: utc) == first)
+    }
+
+    @Test
+    func requestsWithoutIDsAlwaysCount() async throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let anonymous = ompMessage(model: "m", at: now, usage: #"{"totalTokens":3}"#)
+        let numbered = #"{"type":"message","id":7,"timestamp":"2023-11-14T22:00:00Z","message":{"id":7,"role":"assistant","provider":"local","model":"m","usage":{"totalTokens":4}}}"#
+        try write(lines(anonymous, anonymous, numbered, numbered), to: home.appendingPathComponent("one.jsonl"))
+        try write(lines(anonymous), to: home.appendingPathComponent("two.jsonl"))
+        #expect(await makeIndex(.omp, home).report(now: now, calendar: utc).totals().tokens == 17)
+    }
+
+    @Test
+    func aForkLeavesSharedRequestsToTheSessionThatMadeThem() async throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        func session(_ account: String, _ requests: [String: Int]) -> String {
+            requests.sorted { $0.key < $1.key }.reduce(
+                codexLine("session_meta", #"{"creator_account_id":"\#(account)","cwd":"/work/\#(account)"}"#, at: now) + "\n"
+            ) { log, request in
+                let record = #"{"response_id":"\#(request.key)","usage":{"total_tokens":\#(request.value)}}"#
+                return log + codexLine("token_usage_record", record, at: now) + "\n"
+            }
+        }
+        try write(session("first", ["a": 7]), to: home.appendingPathComponent("14/rollout-1.jsonl"))
+        // Longer, so it is read first.
+        try write(session("second", ["a": 7, "b": 5]) + filler, to: home.appendingPathComponent("13/rollout-2.jsonl"))
+
+        let report = await makeIndex(.codex, home).report(now: now, calendar: utc)
+        #expect(report.totals(by: \.project).mapValues(\.tokens) == ["first": 7, "second": 5])
+        #expect(report.owned(by: ["chatgpt:first"]).totals().tokens == 7)
+    }
+
+    @Test
+    func copiesCountWhenTheirOriginalIsDeleted() async throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let logs = home.appendingPathComponent("logs")
+        let cache = home.appendingPathComponent("local-usage.plist")
+        let original = logs.appendingPathComponent("1.jsonl")
+        try write(lines(request("a", 10)), to: original)
+        try write(lines(request("a", 10), request("b", 5)), to: logs.appendingPathComponent("2.jsonl"))
+        let index = makeIndex(.omp, logs, cacheURL: cache)
+        #expect(await index.report(now: now, calendar: utc).totals().tokens == 15)
+        await index.save()
+
+        try FileManager.default.removeItem(at: original)
+        for index in [index, makeIndex(.omp, logs, cacheURL: cache)] {
+            #expect(await index.report(now: now, calendar: utc).totals().tokens == 15)
+        }
+    }
+
+    @Test
+    func aCopyMadeJustBeforeTheOriginalIsRewrittenCounts() async throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let original = home.appendingPathComponent("1.jsonl")
+        try write(lines(request("a", 10)), to: original)
+        let index = makeIndex(.omp, home)
+        #expect(await index.report(now: now, calendar: utc).totals().tokens == 10)
+
+        try write(lines(request("a", 10)), to: home.appendingPathComponent("2.jsonl"))
+        // The same file, longer than before.
+        try write(lines(request("b", 5)) + filler, to: original)
+        #expect(await index.report(now: now, calendar: utc).totals().tokens == 15)
+    }
+
+    @Test
+    func aFileThatCannotBeReadKeepsItsCounts() async throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let file = home.appendingPathComponent("1.jsonl")
+        try write(lines(request("a", 10)), to: file)
+        let index = makeIndex(.omp, home)
+        #expect(await index.report(now: now, calendar: utc).totals().tokens == 10)
+
+        try append(lines(request("b", 5)), to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: file.path)
+        #expect(await index.report(now: now, calendar: utc).totals().tokens == 10)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        #expect(await index.report(now: now, calendar: utc).totals().tokens == 15)
+    }
+
+    @Test
     func claudeCodeRepeatsCountOnceWithinAndAcrossRefreshes() async throws {
         let home = try makeHome()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -176,7 +298,7 @@ struct LocalUsageTests {
         #expect(report.rows.map(\.provider) == [.claude])
         #expect(report.rows.map(\.source) == [.claudeCode])
 
-        try append(lines(second, second, claudeMessage(id: "msg_4", at: now)), to: file)
+        try append(lines(second, first, claudeMessage(id: "msg_4", at: now)), to: file)
         #expect(await index.report(now: now, calendar: utc).totals().requests == 3)
     }
 
@@ -319,6 +441,30 @@ struct LocalUsageTests {
     }
 
     @Test
+    func sameSizeRewriteBeforeTheTailRecountsTheFilesOwnRequests() async throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let file = home.appendingPathComponent("session.jsonl")
+        let first = request("a", 10)
+        try write(lines(first) + filler, to: file)
+        let index = makeIndex(.omp, home)
+        #expect(await index.report(now: now, calendar: utc).totals().tokens == 10)
+
+        let changed = request("a", 20)
+        try overwriteStart(of: file, with: changed)
+        #expect(await index.report(now: now, calendar: utc).totals().tokens == 20)
+        try FileManager.default.removeItem(at: file)
+        let moved = home.appendingPathComponent("moved.jsonl")
+        try write(lines(first), to: moved)
+        #expect(await index.report(now: now, calendar: utc).totals().tokens == 10)
+
+        // This one grew, but no longer ends where reading stopped.
+        try overwriteStart(of: moved, with: changed)
+        try append(event(3), to: moved)
+        #expect(await index.report(now: now, calendar: utc).totals().tokens == 23)
+    }
+
+    @Test
     func appendedLinesAreReadWithoutReadingTheStartAgain() async throws {
         let home = try makeHome()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -343,6 +489,25 @@ struct LocalUsageTests {
     }
 
     @Test
+    func oversizedLinesAreSkippedThroughTheirNewline() async throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let file = home.appendingPathComponent("session.jsonl")
+        let limit = event(1).utf8.count - 1
+        let index = LocalUsageIndex(
+            roots: [.init(source: .omp, directory: home, owner: nil)], cacheURL: nil, maxLineBytes: limit
+        )
+        let oversized = ompMessage(model: "m", at: now, usage: #"{"totalTokens":9}"#,
+            extra: #","content":"\#(String(repeating: "x", count: limit * 4))""#)
+        try write(event(1) + oversized, to: file)
+        #expect(await index.report(now: now, calendar: utc).totals().tokens == 1)
+        try append("\n" + event(2) + event(33) + event(4), to: file)
+        #expect(await index.report(now: now, calendar: utc).totals().tokens == 7)
+        try append(event(8), to: file)
+        #expect(await index.report(now: now, calendar: utc).totals().tokens == 15)
+    }
+
+    @Test
     func theCacheSurvivesARestartAndADamagedOneIsRebuilt() async throws {
         let home = try makeHome()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -352,7 +517,7 @@ struct LocalUsageTests {
         let pin = #"{"type":"credential_pin","provider":"openai-codex","hash":"abc"}"# + "\n"
         try write(pin + event(10) + filler, to: file)
         let first = makeIndex(.omp, logs, cacheURL: cache)
-        let before = await first.report(now: now, calendar: utc)
+        _ = await first.report(now: now, calendar: utc)
         await first.save()
         let mode = try #require(FileManager.default.attributesOfItem(atPath: cache.path)[.posixPermissions] as? Int)
         #expect(mode == 0o600)
@@ -360,9 +525,8 @@ struct LocalUsageTests {
         // The start is now unreadable, so its tokens and login can only come from the cache.
         let start = pin + event(10)
         try overwriteStart(of: file, with: String(repeating: "x", count: start.utf8.count - 1))
-        let second = makeIndex(.omp, logs, cacheURL: cache)
-        #expect(await second.report(now: now, calendar: utc) == before)
         try append(event(20), to: file)
+        let second = makeIndex(.omp, logs, cacheURL: cache)
         #expect(await second.report(now: now, calendar: utc).owned(by: ["pin:abc"]).totals().tokens == 30)
         await second.save()
 
@@ -376,7 +540,31 @@ struct LocalUsageTests {
     }
 
     @Test
-    func erasingDeletesTheCacheFile() async throws {
+    func invalidCachedNumbersRebuildFromLogs() async throws {
+        let home = try makeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let cache = home.appendingPathComponent("local-usage.plist")
+        try write(event(10), to: home.appendingPathComponent("session.jsonl"))
+        let first = await makeIndex(.omp, home, cacheURL: cache).report(now: now, calendar: utc)
+        let data = try Data(contentsOf: cache)
+        let decoded = try PropertyListSerialization.propertyList(from: data, format: nil)
+        var plist = try #require(decoded as? [String: Any])
+        for damaged in [
+            LocalUsageSums(requests: 1_000_000_001, tokens: 10),
+            LocalUsageSums(requests: -1, tokens: 10),
+            LocalUsageSums(requests: 1, tokens: .nan),
+            LocalUsageSums(requests: 1, tokens: -1),
+            LocalUsageSums(requests: 1, tokens: 42, recordedCost: .infinity)
+        ] {
+            plist["bucketSums"] = withUnsafeBytes(of: damaged) { Data($0) }
+            try PropertyListSerialization.data(fromPropertyList: plist, format: .binary, options: 0).write(to: cache)
+            let rebuilt = makeIndex(.omp, home, cacheURL: cache)
+            #expect(await rebuilt.report(now: now, calendar: utc) == first)
+        }
+    }
+
+    @Test
+    func erasingDeletesTheCacheAndAnyInterruptedWrite() async throws {
         let home = try makeHome()
         defer { try? FileManager.default.removeItem(at: home) }
         let logs = home.appendingPathComponent("logs")
@@ -384,10 +572,12 @@ struct LocalUsageTests {
         try write(event(10), to: logs.appendingPathComponent("session.jsonl"))
         let index = makeIndex(.omp, logs, cacheURL: cache)
         _ = await index.report(now: now, calendar: utc)
-        #expect(FileManager.default.fileExists(atPath: cache.path))
+        let temporary = cache.appendingPathExtension("tmp")
+        try FileManager.default.copyItem(at: cache, to: temporary)
         await index.erase()
         await index.save()
         #expect(!FileManager.default.fileExists(atPath: cache.path))
+        #expect(!FileManager.default.fileExists(atPath: temporary.path))
         #expect(await index.report(now: now, calendar: utc).totals().tokens == 10)
     }
 
@@ -629,6 +819,10 @@ struct LocalUsageTests {
         let seconds = Int((date ?? now).timeIntervalSince1970)
         return #"{"type":"model_usage","provider":"openai-codex","model":"model","timestamp":\#(seconds),"usage":{"totalTokens":\#(tokens)}}"# + "\n"
     }
+}
+
+private func request(_ id: String, _ tokens: Int) -> String {
+    #"{"type":"model_usage","id":"\#(id)","timestamp":"2023-11-14T22:00:00Z","provider":"local","model":"m","usage":{"totalTokens":\#(tokens)}}"#
 }
 
 /// An ignored line longer than the 1 KB that is compared before a file is read further.

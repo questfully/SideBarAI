@@ -89,8 +89,18 @@ struct LocalUsageSums: Sendable {
     }
 }
 
+/// A hash that is the same after a restart, unlike Swift's own.
+func fnv1a(_ bytes: some Sequence<UInt8>, seed: Int64 = Int64(bitPattern: 0xcbf2_9ce4_8422_2325)) -> Int64 {
+    var hash = seed
+    for byte in bytes {
+        hash = (hash ^ Int64(byte)) &* 0x0000_0100_0000_01b3
+    }
+    return hash
+}
+
 /// One counted request.
-struct LocalUsageEntry {
+struct LocalUsageEntry: Sendable {
+    let requestID: Int64?
     let key: LocalUsageKey
     let sums: LocalUsageSums
 }
@@ -116,11 +126,9 @@ struct LocalUsageParser: Codable, Sendable {
     /// Session tiers by provider ID; missing means standard.
     private var tiers: [String: ServiceTier] = [:]
     private var model: String?
-    /// Claude Code repeats a response once per content block.
-    private var lastResponse: String?
     private var hasSessionHeader = false
     private var hasUsageRecords = false
-    private var lastSessionTotal: Double?
+    private(set) var lastSessionTotal: Double?
 
     init(source: LocalUsageSource, rootOwner: String?) {
         self.source = source
@@ -152,6 +160,13 @@ struct LocalUsageParser: Codable, Sendable {
         return value
     }
 
+    private func requestID(_ id: String?, _ suffix: String? = nil) -> Int64? {
+        guard let id, !id.isEmpty else { return nil }
+        let hash = fnv1a(id.utf8, seed: fnv1a(source.rawValue.utf8))
+        guard let suffix else { return hash }
+        return fnv1a(suffix.utf8, seed: fnv1a(CollectionOfOne(UInt8(0)), seed: hash))
+    }
+
     private mutating func parseOMP(_ line: UnsafeRawBufferPointer, decoder: JSONDecoder) -> LocalUsageEntry? {
         switch line.entryType {
         case "session":
@@ -173,25 +188,27 @@ struct LocalUsageParser: Codable, Sendable {
         case "model_usage":
             guard line.contains("\"usage\""),
                   let request = decoder.decode(OMPRequest.self, line: line) else { return nil }
-            return ompEntry(request, loggedAt: nil)
+            return ompEntry(request, id: request.id?.text, loggedAt: request.timestamp)
         case "message":
             guard line.contains("\"usage\""),
                   let entry = decoder.decode(OMPMessageEntry.self, line: line),
                   entry.message.role == "assistant" else { return nil }
-            return ompEntry(entry.message, loggedAt: entry.timestamp)
+            return ompEntry(entry.message, id: entry.id?.text, loggedAt: entry.timestamp)
         default:
             break
         }
         return nil
     }
 
-    private func ompEntry(_ request: OMPRequest, loggedAt: LogDate?) -> LocalUsageEntry? {
+    private func ompEntry(_ request: OMPRequest, id: String?, loggedAt: LogDate?) -> LocalUsageEntry? {
         guard let usage = request.usage,
               let providerID = Self.trimmed(request.provider)?.lowercased(),
               let model = Self.trimmed(request.model),
               let date = request.timestamp?.date ?? loggedAt?.date else { return nil }
         let credential = request.credentialId?.value.flatMap { Int(exactly: $0) }.map { "cred:\(providerID):\($0)" }
         return entry(
+            // A copied entry keeps its ID and time. The provider's response ID is no help: local servers may repeat it.
+            requestID: id.flatMap { id in loggedAt?.timestampText.flatMap { requestID(id, $0) } },
             date: date, owner: owners[providerID] ?? credential, providerID: providerID, model: model,
             tokens: RequestTokens(
                 input: usage.input?.value, output: usage.output?.value,
@@ -208,14 +225,12 @@ struct LocalUsageParser: Codable, Sendable {
               let response = decoder.decode(ClaudeCodeEntry.self, line: line),
               response.type == "assistant",
               let message = response.message, let usage = message.usage,
-              let model = Self.trimmed(message.model), model != "<synthetic>" else { return nil }
-        let responseID = message.id.map { "\($0) \(response.requestId ?? "")" }
-        if let responseID, responseID == lastResponse { return nil }
-        lastResponse = responseID
-        guard let date = response.timestamp?.date else { return nil }
+              let model = Self.trimmed(message.model), model != "<synthetic>",
+              let date = response.timestamp?.date else { return nil }
 
         project = Self.projectName(response.cwd)
         return entry(
+            requestID: requestID(message.id, response.requestId),
             date: date, owner: rootOwner, providerID: RatedProviderID.claude, model: model,
             tokens: RequestTokens(
                 input: usage.input?.value, output: usage.output?.value,
@@ -246,7 +261,9 @@ struct LocalUsageParser: Codable, Sendable {
                   let record = decoder.decode(CodexEntry<CodexUsageRecord>.self, line: line),
                   let usage = record.payload.usage else { return nil }
             hasUsageRecords = true
-            return codexEntry(usage, model: record.payload.model, at: record.timestamp)
+            return codexEntry(
+                usage, model: record.payload.model, at: record.timestamp, responseID: record.payload.responseID?.text
+            )
         case "event_msg":
             if line.contains("\"thread_settings_applied\"") {
                 if let event = decoder.decode(CodexEntry<CodexSettingsEvent>.self, line: line)?.payload,
@@ -270,12 +287,15 @@ struct LocalUsageParser: Codable, Sendable {
         return nil
     }
 
-    private func codexEntry(_ usage: CodexUsage, model recordedModel: String?, at timestamp: LogDate?) -> LocalUsageEntry? {
+    private func codexEntry(
+        _ usage: CodexUsage, model recordedModel: String?, at timestamp: LogDate?, responseID: String? = nil
+    ) -> LocalUsageEntry? {
         guard let date = timestamp?.date else { return nil }
         let cached = usage.cachedInput?.value
         // Codex counts cached input inside the input.
         let input = usage.input?.value.flatMap { input in cached.map { input - $0 } }
         return entry(
+            requestID: requestID(responseID),
             date: date, owner: owners[RatedProviderID.codex] ?? rootOwner, providerID: RatedProviderID.codex,
             model: Self.trimmed(recordedModel) ?? model ?? "unknown",
             tokens: RequestTokens(
@@ -286,7 +306,7 @@ struct LocalUsageParser: Codable, Sendable {
     }
 
     private func entry(
-        date: Date, owner: String?, providerID: String, model: String, tokens: RequestTokens,
+        requestID: Int64?, date: Date, owner: String?, providerID: String, model: String, tokens: RequestTokens,
         tier: ServiceTier, usOnly: Bool = false, recordedCost: Double = 0
     ) -> LocalUsageEntry {
         let input = max(tokens.input ?? 0, 0)
@@ -318,6 +338,7 @@ struct LocalUsageParser: Codable, Sendable {
         }
 
         return LocalUsageEntry(
+            requestID: requestID,
             key: LocalUsageKey(
                 quarterHour: LocalUsageKey.quarterHour(of: date), owner: owner, providerID: providerID,
                 model: model, project: project, priceClass: priceClass
@@ -366,7 +387,16 @@ private struct LogNumber: Decodable {
     }
 }
 
-/// An ISO 8601 string or epoch time, parsed only when asked for: most repeated lines never need it.
+/// IDs only find copies, so one of an unexpected type must not cost the request.
+private struct LogID: Decodable {
+    let text: String?
+
+    init(from decoder: Decoder) throws {
+        text = try? decoder.singleValueContainer().decode(String.self)
+    }
+}
+
+/// An ISO 8601 string or epoch time.
 private struct LogDate: Decodable {
     private let text: String?
     private let number: Double?
@@ -381,6 +411,8 @@ private struct LogDate: Decodable {
             number = try? container.decode(Double.self)
         }
     }
+
+    var timestampText: String? { text ?? number.map { String($0) } }
 
     var date: Date? {
         guard let text else { return UsageDateParser.epoch(number) }
@@ -474,6 +506,7 @@ private struct OMPTierChange: Decodable {
 }
 
 private struct OMPMessageEntry: Decodable {
+    let id: LogID?
     let timestamp: LogDate?
     let message: OMPRequest
 }
@@ -492,6 +525,7 @@ private struct OMPRequest: Decodable {
         let cttl: CacheLifetimes?
     }
 
+    let id: LogID?
     let role: String?
     let provider: String?
     let model: String?
@@ -562,8 +596,14 @@ private struct CodexTurn: Decodable {
 }
 
 private struct CodexUsageRecord: Decodable {
+    let responseID: LogID?
     let model: String?
     let usage: CodexUsage?
+
+    private enum CodingKeys: String, CodingKey {
+        case responseID = "response_id"
+        case model, usage
+    }
 }
 
 private struct CodexSettingsEvent: Decodable {

@@ -21,7 +21,8 @@ struct ClaudeAdapterTests {
 
         let problem = await adapter.fetch().problem
         #expect(problem?.kind == .notInstalled)
-        #expect(problem?.command == "claude")
+        // A command that is not there yet is no help.
+        #expect(problem?.command == nil)
 
         try write("{}", to: home.appendingPathComponent(".claude.json"))
         #expect(await adapter.fetch().problem?.kind == .keychain)
@@ -389,6 +390,19 @@ struct ClaudeAdapterTests {
         } catch let UsageTransportError.rateLimited(retryAfter) {
             #expect(abs((retryAfter ?? 0) - 600) < 30)
         }
+    }
+
+    @Test
+    func loginTokensNeverReachADiskCache() throws {
+        #expect(UsageHTTPClient().session.configuration.urlCache == nil)
+
+        let folder = try makeHome()
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for name in ["Cache.db", "Cache.db-wal", "fsCachedData/response", "local-usage.plist"] {
+            try write("old", to: folder.appendingPathComponent(name))
+        }
+        UsageHTTPClient.removeOldCache(in: folder)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["local-usage.plist"])
     }
 
     @Test

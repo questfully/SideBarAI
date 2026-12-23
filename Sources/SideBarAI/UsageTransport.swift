@@ -12,10 +12,23 @@ enum UsageTransportError: Error, Equatable, Sendable {
 }
 
 struct UsageHTTPClient: Sendable {
+    /// Without a cache: the shared session writes whole requests to disk, the login token included.
+    private static let uncached: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration)
+    }()
+
+    /// Versions before 1.1 left Claude login tokens in this app's HTTP cache.
+    static func removeOldCache(in folder: URL) {
+        for name in ["Cache.db", "Cache.db-wal", "Cache.db-shm", "fsCachedData"] {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+        }
+    }
     let session: URLSession
     let timeout: TimeInterval
 
-    init(session: URLSession = .shared, timeout: TimeInterval = 15) {
+    init(session: URLSession = UsageHTTPClient.uncached, timeout: TimeInterval = 15) {
         self.session = session
         self.timeout = timeout
     }

@@ -30,6 +30,11 @@ final class SideBarAIAppDelegate: NSObject, NSApplicationDelegate {
     private var hasAnsweredQuit = false
 
     override init() {
+        // First, before anything in this process can open the old cache again.
+        if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first,
+           let identifier = Bundle.main.bundleIdentifier {
+            UsageHTTPClient.removeOldCache(in: caches.appendingPathComponent(identifier))
+        }
         let settings = AppSettings(loginItem: DefaultLaunchAtLoginManager.make())
         let store = UsageStore.live(settings: settings)
         let settingsWindowController = SettingsWindowController(store: store, updates: AppUpdates.shared)

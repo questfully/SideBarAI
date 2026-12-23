@@ -10,8 +10,7 @@ enum CredentialReadIssue: Error, Equatable, Sendable {
 enum ProviderFailure {
     static let claudeNotSetUp = UsageProblem(
         kind: .notInstalled,
-        message: "Claude Code is not set up on this Mac. Install it and sign in to see its usage.",
-        command: "claude"
+        message: "Claude Code is not set up on this Mac. Install it and sign in to see its usage."
     )
 
     static func credential(_ issue: CredentialReadIssue, command: String) -> UsageProblem {
@@ -91,8 +90,7 @@ enum ProviderFailure {
         case .executableNotFound:
             UsageProblem(
                 kind: .notInstalled,
-                message: "OMP is not installed. Install it and sign in to see its accounts.",
-                command: "omp"
+                message: "OMP is not installed. Install it and sign in to see its accounts."
             )
         case .timedOut:
             UsageProblem(kind: .temporary, message: "OMP did not answer in time. Refresh to try again.")
@@ -116,8 +114,7 @@ enum ProviderFailure {
         case .executableNotFound:
             UsageProblem(
                 kind: .notInstalled,
-                message: "The Antigravity CLI is not installed. Install it and sign in to see its usage.",
-                command: "agy"
+                message: "The Antigravity CLI is not installed. Install it and sign in to see its usage."
             )
         case .timedOut:
             UsageProblem(kind: .temporary, message: "Antigravity did not answer in time. Refresh to try again.")

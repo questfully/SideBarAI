@@ -88,6 +88,16 @@ struct SidebarPlacementTests {
     }
 
     @Test
+    func droppingPastAnEdgeAttachesToIt() {
+        let visibleFrame = CGRect(x: 100, y: 50, width: 1_000, height: 700)
+        // A horizontal rail held at its left end hangs far over the right edge when the pointer reaches it.
+        let overRight = CGRect(x: 1_080, y: 300, width: 144, height: 61)
+        let overTop = CGRect(x: 500, y: 720, width: 44, height: 162)
+        #expect(SidebarFramePlacement.nearestEdge(for: overRight, to: visibleFrame, threshold: 72, current: .top) == .right)
+        #expect(SidebarFramePlacement.nearestEdge(for: overTop, to: visibleFrame, threshold: 72, current: .right) == .top)
+    }
+
+    @Test
     func sidebarAttachmentUsesRightEdgeThreshold() {
         let visibleFrame = CGRect(x: 100, y: 50, width: 1_000, height: 700)
         let nearEdge = CGRect(x: 980, y: 200, width: 80, height: 200)

@@ -254,9 +254,7 @@ private struct InsightsTable: View {
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        VStack(spacing: 4) {
-            headings
-            Divider()
+        Group {
             if breakdown.groups.isEmpty {
                 Text("No usage in the last \(range.displayName).")
                     .foregroundStyle(.secondary)
@@ -278,6 +276,9 @@ private struct InsightsTable: View {
         .font(SideBarTheme.caption)
         .foregroundStyle(.secondary)
         .padding(.horizontal, InsightsColumn.inset)
+        .padding(.bottom, 4)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .overlay(alignment: .bottom) { Divider() }
         // Every row already speaks its values with their units.
         .accessibilityHidden(true)
     }
@@ -285,12 +286,17 @@ private struct InsightsTable: View {
     private var rows: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(breakdown.groups) { group in
-                        InsightsRow(group: group, measure: breakdown.measure, isSelected: group.id == selectedID) {
-                            isFocused = true
-                            selection = group.id == selectedID ? nil : group.id
+                // The headings scroll with the rows, because a scroll bar that is always visible narrows both.
+                LazyVStack(spacing: 0, pinnedViews: .sectionHeaders) {
+                    Section {
+                        ForEach(breakdown.groups) { group in
+                            InsightsRow(group: group, measure: breakdown.measure, isSelected: group.id == selectedID) {
+                                isFocused = true
+                                selection = group.id == selectedID ? nil : group.id
+                            }
                         }
+                    } header: {
+                        headings
                     }
                 }
             }

@@ -15,7 +15,10 @@ struct DashboardView: View {
             DashboardHeader(store: store, model: model, offlineSince: lastReading)
                 .padding(12)
                 .fixedSize(horizontal: false, vertical: true)
-                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { headerHeight = $0 }
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                    headerHeight = height
+                    reportHeight()
+                }
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 10) {
@@ -36,8 +39,13 @@ struct DashboardView: View {
                         }
                     }
                     .padding([.horizontal, .bottom], 12)
-                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
+                    .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height in
+                        contentHeight = height
+                        reportHeight()
+                    }
                 }
+                // A scroll bar that is always visible would narrow the cards and change the height just measured.
+                .scrollIndicators(.never)
                 .scrollBounceBehavior(.basedOnSize)
                 .task(id: model.focusedRecordID) {
                     guard let id = model.focusedRecordID else { return }
@@ -49,9 +57,11 @@ struct DashboardView: View {
                 }
             }
         }
-        .onChange(of: headerHeight + contentHeight) { _, height in
-            if headerHeight > 0 && contentHeight > 0 { model.dashboardHeight = ceil(height) }
-        }
+    }
+
+    /// Not through `onChange`, which drops the second of two changes in one frame.
+    private func reportHeight() {
+        if headerHeight > 0 && contentHeight > 0 { model.dashboardHeight = ceil(headerHeight + contentHeight) }
     }
 }
 
@@ -71,7 +81,7 @@ private struct DashboardHeader: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            SidebarGrip(vertical: true, settings: store.settings)
+            SidebarGrip(vertical: true)
             AppGlyph(size: 24)
             VStack(alignment: .leading, spacing: 2) {
                 Text("SideBarAI").font(SideBarTheme.title)

@@ -134,6 +134,7 @@ struct SettingsView: View {
                 ))
                 .labelsHidden()
                 .toggleStyle(.switch)
+                .controlSize(.small)
                 .accessibilityLabel("Check \(provider.displayName)")
                 .help("Check \(provider.displayName)")
             }
@@ -150,14 +151,17 @@ struct SettingsView: View {
         let status = problem?.message ?? record.usageStatus
         return LabeledContent {
             if let command = problem?.command { CopyCommandButton(command) }
-            Toggle("Show", isOn: Binding(
-                get: { store.settings.isShown(record) },
-                set: { store.settings.setShown($0, for: record, among: records) }
-            ))
-            .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .accessibilityLabel("Show \(record.provider.displayName) account \(name)")
+            // What is not installed never shows in the sidebar anyway.
+            if problem?.kind != .notInstalled {
+                Toggle("Show", isOn: Binding(
+                    get: { store.settings.isShown(record) },
+                    set: { store.settings.setShown($0, for: record, among: records) }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .accessibilityLabel("Show \(record.provider.displayName) account \(name)")
+            }
         } label: {
             Text(title).lineLimit(1).truncationMode(.middle).help(title)
             Text(status)
@@ -169,17 +173,20 @@ struct SettingsView: View {
     }
 
     private var keychain: some View {
-        LabeledContent {
-            if !store.claudeKeychainAuthorized {
+        let needsPermission = !store.claudeKeychainEnabled || store.accounts.contains { $0.state.problem?.kind == .keychain }
+        return LabeledContent {
+            if needsPermission {
                 Button("Use Keychain", action: store.authorizeClaudeKeychain)
             }
-            if store.claudeKeychainAuthorized || store.claudeKeychainEnabled {
+            if store.claudeKeychainEnabled {
                 Button("Stop Using", action: store.disableClaudeKeychain)
                     .accessibilityLabel("Stop using Keychain for Claude Code")
             }
         } label: {
             Text("Keychain")
-            Text(store.claudeKeychainMessage ?? "SideBarAI reads Claude Code's login only after you allow it.")
+            Text(store.claudeKeychainMessage ?? (needsPermission
+                ? "SideBarAI reads Claude Code's login only after you allow it."
+                : "Allowed. Used only for logins OMP does not know."))
                 .fixedSize(horizontal: false, vertical: true)
         }
     }

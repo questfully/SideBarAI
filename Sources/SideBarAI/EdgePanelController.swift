@@ -244,6 +244,7 @@ enum SidebarFramePlacement {
         return PeekTail(edge: edge, position: min(max(offset, margin), length - margin) / length)
     }
 
+    /// Negative past the edge: a panel dropped half outside belongs to that edge most of all.
     private static func edgeDistance(
         for frame: CGRect,
         to visibleFrame: CGRect,
@@ -251,13 +252,13 @@ enum SidebarFramePlacement {
     ) -> CGFloat {
         switch edge {
         case .left:
-            abs(frame.minX - visibleFrame.minX)
+            frame.minX - visibleFrame.minX
         case .right:
-            abs(visibleFrame.maxX - frame.maxX)
+            visibleFrame.maxX - frame.maxX
         case .top:
-            abs(visibleFrame.maxY - frame.maxY)
+            visibleFrame.maxY - frame.maxY
         case .bottom:
-            abs(frame.minY - visibleFrame.minY)
+            frame.minY - visibleFrame.minY
         }
     }
 
@@ -582,8 +583,9 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
         generation &+= 1
         target = mode
         model.isPresented = false
+        // The frame first: content laid out at the old width would report the wrong height.
+        layout(for: mode)
         model.mode = mode
-        layout()
         // Draws the hidden state at the final size, so the animation has somewhere to start.
         hostingView.needsLayout = true
         hostingView.layoutSubtreeIfNeeded()
@@ -682,8 +684,9 @@ final class EdgePanelController: NSObject, NSWindowDelegate {
         )
     }
 
-    private func layout() {
-        guard !lifecycleState.isDragging, !lifecycleState.isShutdown, let frame = frame(for: model.mode) else { return }
+    private func layout(for mode: SidebarModel.Mode? = nil) {
+        guard !lifecycleState.isDragging, !lifecycleState.isShutdown,
+              let frame = frame(for: mode ?? model.mode) else { return }
         setPanelFrame(frame)
     }
 

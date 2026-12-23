@@ -301,11 +301,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             context.compositingOperation = .sourceOver
             NSBezierPath(roundedRect: panelRect, xRadius: 2.5, yRadius: 2.5).fill()
 
-            context.compositingOperation = .clear
             for (index, width) in widths.enumerated() {
-                let meter = NSRect(x: 11.5, y: 11.25 - Double(index) * 3.75, width: width, height: 1.75)
+                let track = NSRect(x: 11.5, y: 11.25 - Double(index) * 3.75, width: 4.5, height: 1.75)
+                // Half erased, so an almost empty meter still reads as one.
+                context.compositingOperation = .destinationOut
+                NSColor.black.withAlphaComponent(0.4).setFill()
+                NSBezierPath(roundedRect: track, xRadius: 0.875, yRadius: 0.875).fill()
+                context.compositingOperation = .clear
                 let radius = min(width, 1.75) / 2
-                NSBezierPath(roundedRect: meter, xRadius: radius, yRadius: radius).fill()
+                NSBezierPath(
+                    roundedRect: NSRect(x: track.minX, y: track.minY, width: width, height: track.height),
+                    xRadius: radius, yRadius: radius
+                ).fill()
             }
             context.compositingOperation = .sourceOver
             return true

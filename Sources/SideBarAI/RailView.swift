@@ -86,7 +86,7 @@ private struct RailView: View {
         let metrics = RailMetrics(isSlim: store.settings.slimRail, isHorizontal: horizontal, tiles: max(records.count, 1))
         let layout = horizontal ? AnyLayout(HStackLayout(spacing: metrics.spacing)) : AnyLayout(VStackLayout(spacing: metrics.spacing))
         layout {
-            SidebarGrip(vertical: horizontal, settings: store.settings)
+            SidebarGrip(vertical: horizontal)
             ScrollView(horizontal ? .horizontal : .vertical) {
                 layout {
                     if records.isEmpty {
@@ -116,6 +116,8 @@ private struct RailView: View {
             Button("Settings…", action: model.showSettings)
             Divider()
             Button("Hide Sidebar", action: model.hide)
+            // The menu bar icon can be hidden by macOS or another app, and with it the only other way to quit.
+            Button("Quit SideBarAI") { NSApplication.shared.terminate(nil) }
         }
     }
 }

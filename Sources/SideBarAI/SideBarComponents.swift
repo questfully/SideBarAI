@@ -108,7 +108,6 @@ struct CostLabel: View {
 
 struct SidebarGrip: View {
     let vertical: Bool
-    let settings: AppSettings
     @State private var hovering = false
 
     var body: some View {
@@ -118,19 +117,9 @@ struct SidebarGrip: View {
             .frame(width: vertical ? 14 : 28, height: vertical ? 28 : 14)
             .overlay { NativeGrip() }
             .onHover { hovering = $0 }
-            .focusable()
-            .onMoveCommand { direction in
-                switch direction {
-                case .left: settings.edge = .left
-                case .right: settings.edge = .right
-                case .up: settings.edge = .top
-                case .down: settings.edge = .bottom
-                default: break
-                }
-            }
-            .help("Drag to move the sidebar or use the arrow keys to choose a screen edge")
-            .accessibilityLabel("Move sidebar")
-            .accessibilityHint("Use the arrow keys to choose a screen edge")
+            .help("Drag to move the sidebar")
+            // Settings and the menu offer the same choice without a pointer.
+            .accessibilityHidden(true)
     }
 }
 

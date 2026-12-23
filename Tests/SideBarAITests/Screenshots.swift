@@ -298,7 +298,7 @@ final class Demo {
 
     static let nothingSetUp: [Account] = [
         Account(provider: .antigravity, id: "antigravity", state: .unavailable(UsageProblem(
-            kind: .notInstalled, message: "The Antigravity CLI is not installed.", command: "agy"
+            kind: .notInstalled, message: "The Antigravity CLI is not installed. Install it and sign in to see its usage."
         )))
     ]
 

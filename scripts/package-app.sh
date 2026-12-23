@@ -16,7 +16,10 @@ APP_BUNDLE="$STAGE/SideBarAI.app"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/Frameworks"
 cp Packaging/Info.plist "$APP_BUNDLE/Contents/Info.plist"
 cp Packaging/AppIcon.icns "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
-ditto "$BUILD_DIR/SideBarAI" "$APP_BUNDLE/Contents/MacOS/SideBarAI"
+# SwiftPM records the deployment target as the SDK, and macOS then runs the app with the look and rules of that old version.
+vtool -set-build-version macos "$(/usr/libexec/PlistBuddy -c 'Print LSMinimumSystemVersion' Packaging/Info.plist)" "$(xcrun --show-sdk-version)" \
+    -replace -output "$APP_BUNDLE/Contents/MacOS/SideBarAI" "$BUILD_DIR/SideBarAI"
+chmod 755 "$APP_BUNDLE/Contents/MacOS/SideBarAI"
 ditto "$BUILD_DIR/SideBarAI_SideBarAI.bundle" "$APP_BUNDLE/Contents/Resources/SideBarAI_SideBarAI.bundle"
 ditto .build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework "$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
 mkdir -p "$APP_BUNDLE/Contents/Resources/ThirdPartyLicenses"

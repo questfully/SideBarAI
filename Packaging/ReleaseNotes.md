@@ -1,0 +1,1 @@
+**Please update.** Versions up to 1.0.14 saved the Claude login token in plain text in the app's own cache on your Mac. Version 1.1.1 no longer does this, and deletes the old cache file the first time it opens.

@@ -106,6 +106,8 @@ SIDEBARAI_SCREENSHOTS=docs/images swift test --filter Screenshots/readme
 
 `bash scripts/build-install.sh --publish` or `SIDEBARAI_PUBLISH=1 bash scripts/package-app.sh release` publishes a release. It assigns the next version and build number, signs with Developer ID (team `F57QJC4XU3`), notarizes with the Keychain profile `notary`, staples, checks Gatekeeper, and creates a new release in `questfully/SideBarAI`. It compares the uploaded and the public download with the original before it pushes the signed update feed and the cask to `questfully/homebrew-tap` from its own clone in `dist/update-tap`. Existing releases are never overwritten. With `--publish`, `--dry-run` only skips the installation.
 
+Before each release, replace the text in `Packaging/ReleaseNotes.md`. It appears in the app's update window and on the GitHub page. The release stops if the text is empty or was already used for the last one.
+
 Each release keeps its app, archive, feed and notarization record in `dist/releases/<version>/`. Do not delete a failed release directory or draft before you have looked at its Apple submission and GitHub draft. A build lock prevents two runs at once.
 
 - If the team has several Developer ID certificates, set `SIDEBARAI_DEVELOPER_IDENTITY` to the 40-character fingerprint from `security find-identity -v -p codesigning`.

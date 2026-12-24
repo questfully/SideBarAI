@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parent.parent
 NAME = "SideBarAI"
@@ -26,6 +27,7 @@ CHECKOUT = ROOT / "dist/update-tap"
 RELEASES = ROOT / "dist/releases"
 SPARKLE = ROOT / ".build/artifacts/sparkle/Sparkle/bin"
 SIGNING = ROOT / "scripts/signing.swift"
+NOTES = ROOT / "Packaging/ReleaseNotes.md"
 TEAM = "F57QJC4XU3"
 REQUIREMENT = (f'=identifier "{IDENTIFIER}" and anchor apple generic and '
                'certificate 1[field.1.2.840.113635.100.6.2.6] exists and '
@@ -101,6 +103,23 @@ def digest(path):
     return h.hexdigest()
 
 
+def appcast_xml(version, build, url, length, signature, notes):
+    return f'''<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="{NS['sparkle']}"><channel>
+<title>{NAME} Updates</title><link>https://github.com/{REPO}</link><description>Signed Apple Silicon updates</description>
+<item><title>{NAME} {version}</title><description sparkle:format="markdown">{escape(notes)}</description>
+<sparkle:version>{build}</sparkle:version>
+<sparkle:shortVersionString>{version}</sparkle:shortVersionString><sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+<enclosure url="{url}" length="{length}" type="application/octet-stream" sparkle:edSignature="{signature}" /></item>
+</channel></rss>
+'''
+
+
+def require_new_notes(notes, feed):
+    if not notes or notes in (e.text.strip() for e in feed.findall(".//item/description") if e.text):
+        raise ValueError(f"Write the notes for this release in {NOTES.relative_to(ROOT)}")
+
+
 def selftest():
     assert next_version(["1.0.1", "1.0.9", "1.0.10"], ["1", "9"]) == ("1.0.11", "10")
     assert next_version(["1.9", "2.0.4"], ["3", "4"]) == ("2.0.5", "5")
@@ -118,6 +137,17 @@ def selftest():
             pass
         else:
             raise AssertionError("Unsafe or exhausted build accepted")
+    notes = "**Fixed** a < b & c\n\n- ]]> stays text"
+    feed = ET.fromstring(appcast_xml("1.0", "1", "https://example.com/a.zip", 1, "", notes))
+    assert feed.find(".//item/description").text == notes
+    require_new_notes("Something else", feed)
+    for old in ("", notes):
+        try:
+            require_new_notes(old, feed)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Missing or repeated release notes accepted")
     identity_a, identity_b = "A" * 40, "B" * 40
     identities = "\n".join(
         f' {n}) {fingerprint} "Developer ID Application: Test ({TEAM})"'
@@ -180,10 +210,12 @@ def main(source, final):
         previous = info(final)
         versions.append(previous["CFBundleShortVersionString"])
         builds.append(previous["CFBundleVersion"])
+    notes = NOTES.read_text(encoding="utf-8").strip()
     feed = CHECKOUT / f"appcasts/{SLUG}.xml"
     if feed.exists():
         run("Existing feed signature", "/usr/bin/swift", str(SIGNING), "verify", public_key, str(feed))
         tree = ET.parse(feed)
+        require_new_notes(notes, tree)
         versions.extend(e.text for e in tree.findall(".//sparkle:shortVersionString", NS))
         builds.extend(e.text for e in tree.findall(".//sparkle:version", NS))
     pages = json.loads(run("Release inventory", "gh", "api", "--paginate", "--slurp", f"repos/{REPO}/releases?per_page=100"))
@@ -240,19 +272,12 @@ def main(source, final):
     tag = TAG_PREFIX + version
     url = f"https://github.com/{REPO}/releases/download/{tag}/{archive.name}"
     appcast = output / "appcast.xml"
-    appcast.write_text(f'''<?xml version="1.0" encoding="utf-8"?>
-<rss version="2.0" xmlns:sparkle="{NS['sparkle']}"><channel>
-<title>{NAME} Updates</title><link>https://github.com/{REPO}</link><description>Signed Apple Silicon updates</description>
-<item><title>{NAME} {version}</title><sparkle:version>{build}</sparkle:version>
-<sparkle:shortVersionString>{version}</sparkle:shortVersionString><sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
-<enclosure url="{url}" length="{archive.stat().st_size}" type="application/octet-stream" sparkle:edSignature="{signature}" /></item>
-</channel></rss>
-''')
+    appcast.write_text(appcast_xml(version, build, url, archive.stat().st_size, signature, notes), encoding="utf-8")
     run("Sign appcast", "/usr/bin/swift", str(SIGNING), "sign", str(SPARKLE / "sign_update"), IDENTIFIER, public_key, str(appcast))
     run("Verify appcast signature", "/usr/bin/swift", str(SIGNING), "verify", public_key, str(appcast))
     expected = {p.name: digest(p) for p in (archive, appcast)}
     run("Create draft release", "gh", "release", "create", tag, "--repo", REPO, "--target", "main", "--draft",
-        "--title", f"{NAME} {version}", "--notes", "Developer ID signed, Apple-notarized, stapled Apple Silicon app with signed Sparkle updates. Authored sources are not included in these release assets.", str(archive), str(appcast))
+        "--title", f"{NAME} {version}", "--notes", notes + "\n\nDeveloper ID signed, Apple-notarized, stapled Apple Silicon app with signed Sparkle updates. Authored sources are not included in these release assets.", str(archive), str(appcast))
     with tempfile.TemporaryDirectory(prefix=f"{SLUG}-verify-") as temporary:
         run("Verify uploaded draft", "gh", "release", "download", tag, "--repo", REPO, "--dir", temporary)
         if any(digest(Path(temporary) / name) != value for name, value in expected.items()):
